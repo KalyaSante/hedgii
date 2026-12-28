@@ -897,6 +897,10 @@ copy_resource() {
         return 1
     fi
 
+    # A file sent to "configs/" goes into this directory and keeps its name
+    if [[ ! -d "$source" && "$dest_relative" == */ ]]; then
+        dest_relative+="$(basename "$source")"
+    fi
     local linked=""
     [[ -d "$source" && "$(get_staging_mode)" == "direct" ]] && linked=1
     choose_destination "$staging_dir" "$dest_relative" "source_$source_index/$(basename "$source")" "$source" "$linked"
@@ -1176,7 +1180,11 @@ encrypt_staging() {
 
     local archiver archiver_err
     local -a status=()
-    archiver_err=$(mktemp)
+    if ! archiver_err=$(mktemp); then
+        # Without it the archiver doesn't even start, and an empty archive would look fine
+        hedgii_log "ERROR" "Cannot create a temporary file (disk full?), nothing archived" >&2
+        return 1
+    fi
     # PIPESTATUS tells which side failed. The { } || true keeps set -e from exiting before it is read.
     if [[ "$archive_extension" == "zip" ]]; then
         archiver="zip"
