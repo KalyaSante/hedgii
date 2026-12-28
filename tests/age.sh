@@ -383,6 +383,8 @@ EOF
     # An archive of this name already exists (clock set back...): never overwritten
     rm -f "$fake/"*; mkdir -p "$fake"
     printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20200103_000000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$fake/date"; chmod +x "$fake/date"
+    printf '#!/bin/sh\necho srv\n' > "$fake/hostname"; chmod +x "$fake/hostname"
+    echo old > "$BACKUPS/hedgii_backup_20200103_000000_srv.tar.gz.age"
     write_config tar.gz "$AGGRESSIVE"; snapshot
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
     check "archive name already taken: curl exits 3 (got $rc)" test "$rc" -eq 3
@@ -638,13 +640,24 @@ section_verify() {
     check "verify leaves no temp dir" no_staging
     # Remote folder shared with another server: check the latest archive of this one
     local foreign mine; mine=$(tail -n1 "$BACKUPS/hedgii_checksums.sha256" | cut -d' ' -f3)
-    foreign="hedgii_backup_29991231_000000.${mine#*.}"
+    foreign="hedgii_backup_29991231_000000_other.${mine#*.}"
     cp "$REMOTE/$mine" "$REMOTE/$foreign"; : > "$TMP/run.out"
     check "shared remote: verify checks the latest archive of this machine" hedgii verify --remote
     check "shared remote: and names it" logged "SUMMARY verify=success source=remote archive=$mine"
     : > "$TMP/run.out"
     check "shared remote: with the private key, the newest of all" hedgii verify --remote --identity "$KEYS/main.key"
     check "shared remote: and names it (full check)" logged "SUMMARY verify=success source=remote archive=$foreign"
+    # Two servers starting within the same second: neither overwrites the other's archive
+    local host servers="$TMP/servers"; mkdir -p "$servers/fake"
+    printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20260301_020000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$servers/fake/date"
+    for host in web-1 'db_2.example.org' ''; do
+        printf '#!/bin/sh\necho "%s"\n' "$host" > "$servers/fake/hostname"; chmod +x "$servers/fake/"*
+        write_config tar.gz ".settings.backup_dir = (\$tmp + \"/servers/$host-backups\")"
+        run_rc env PATH="$servers/fake:$PATH" bash "$ROOT/hedgii.sh" curl; check "same second, server '$host': curl exits 0 (got $rc)" test "$rc" -eq 0
+        run_rc hedgii verify --remote; check "same second, server '$host': verify exits 0 (got $rc)" test "$rc" -eq 0
+    done
+    check "same second: one archive per server" test "$(cd "$REMOTE" && echo hedgii_backup_20260301_020000*)" = "hedgii_backup_20260301_020000_db-2-example-org.tar.gz.age hedgii_backup_20260301_020000_unknown.tar.gz.age hedgii_backup_20260301_020000_web-1.tar.gz.age"
+    rm "$REMOTE"/hedgii_backup_20260301_*; write_config zip
     # Its latest archive disappeared from the remote: older ones being fine is not enough
     mv "$REMOTE/$mine" "$TMP/moved"
     run_rc hedgii verify --remote
@@ -749,6 +762,29 @@ section_retention() {
     fixtures; write_config tar.gz; : > "$TMP/run.out"
     run_rc hedgii validate-config
     check "validate-config warns about the .gpg archives that retention will delete" logged 'WARN.*\.gpg'
+    # A missing or incomplete source: the backup is sent, but the older ones may be the only complete
+    # ones, so nothing is deleted, here or on the remote
+    local kind
+    for enc in age gpg; do for kind in missing unreadable; do
+        extra=.; [[ $enc == age ]] || extra="$GPG_SETTINGS"
+        fixtures; : > "$TMP/run.out"; : > "$HEDGII_LOG_FILE"; mkdir -p "$TMP/fake"; rm -f "$TMP/fake/"*
+        write_config tar.gz "$extra | $AGGRESSIVE | .backup_sources += [{source: \"$TMP/disk\", destination: \"disk\", description: \"Unmounted disk\"}]"
+        rm -rf "$TMP/disk"
+        if [[ $kind == unreadable ]]; then
+            mkdir "$TMP/disk"; echo x > "$TMP/disk/x"
+            printf '#!/bin/sh\n"%s" "$@"; rc=$?\ncase " $* " in *" --dry-run "*|*"/src/"*) exit $rc ;; esac\nexit 23\n' "$(command -v rsync)" > "$TMP/fake/rsync"; chmod +x "$TMP/fake/rsync"
+        fi
+        run_rc env PATH="$TMP/fake:$PATH" bash "$ROOT/hedgii.sh" curl
+        check "$enc, $kind source: the backup is still made and sent (got $rc)" test "$rc" -eq 0 -a "$(find "$REMOTE" -newer "$HEDGII_CONFIG_FILE" -name 'hedgii_backup_*' | wc -l)" -eq 1
+        check "$enc, $kind source: no older local archive deleted (kept $(days "$BACKUPS"))" bash -c '[[ "$1" == *12345678* ]]' _ "$(days "$BACKUPS")"
+        check "$enc, $kind source: no older remote archive deleted (kept $(days "$REMOTE"))" bash -c '[[ "$1" == *1235678* ]]' _ "$(days "$REMOTE")"
+        check "$enc, $kind source: ERROR names it (so the notification is a warning)" grep -q "\[ERROR\].*$TMP/disk" "$HEDGII_LOG_FILE"
+        refute "$enc, $kind source: not announced as complete" logged 'status=success|Your data is safe'
+        # Back to normal: retention applies again
+        mkdir -p "$TMP/disk"; sleep 1
+        run_rc hedgii curl
+        check "$enc, $kind source is back: retention applies again (kept $(days "$REMOTE") remotely)" bash -c '[[ "$1" != *1235678* ]]' _ "$(days "$REMOTE")"
+    done; done
     # A full run applies the same policy
     fixtures; write_config tar.gz '.retention = {local_keep_last: 3, local_keep_days: 0}'
     run_rc hedgii curl

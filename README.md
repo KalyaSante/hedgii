@@ -339,7 +339,11 @@ Control Hedgii's behavior and sync options:
 }
 ```
 
-- **One remote folder per server**: archive names don't contain the host, and `remote_keep_days` applies to the whole folder.
+- **One remote folder per server** (`onedrive:hedgii-backups/my-server/`): `remote_keep_days` applies to every archive of the folder, whoever made
+  it, and `.gpg` names don't contain the host.
+- When a source is missing or could not be copied entirely (disk not mounted...), the backup is still made and sent, but nothing is deleted, locally or
+  remotely, and the run is reported as a warning: the older archives may be the only complete ones. Remove obsolete sources from the
+  configuration, or retention stays suspended. A failed `custom_commands` entry with `continue_on_error: true` doesn't count.
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
@@ -389,7 +393,7 @@ Control Hedgii's behavior and sync options:
   - Default: `"tar.gz"`
   - **`"zip"`**: Windows-friendly, better integration, native support
   - **`"tar.gz"`**: Unix-standard, better compression, preserves permissions
-  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.{gpg|age}`
+  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg`, or `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.age`
 
 #### **☁️ Sync Method Configuration**
 
@@ -975,19 +979,20 @@ A notification failure is logged as WARN and never fails the backup.
 Validate with `hedgii test-notify`.
 
 A successful run is reported as `warning` when it logged an `[ERROR]` (a non-blocking command
-failed, for instance) or when an older archive is still waiting to be uploaded.
+failed or a source is missing, for instance) or when an older archive is still waiting to be uploaded.
 
 ## ♻️ Restoring a Backup
 
-Archives are `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.{gpg|age}`, in `backup_dir` and on the remote.
+Archives are `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg` (gpg mode) or
+`hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.age` (age mode), in `backup_dir` and on the remote.
 `scripts/decrypt.sh` detects the format and the encryption (from the name, or from the content).
 
 #### **`.age` archives (age mode)**
 
 From your computer, with the archive and your private key, nothing else:
 ```bash
-rclone copy onedrive:hedgii-backups/hedgii_backup_20261018_020000.zip.age .
-bash scripts/decrypt.sh --identity hedgii.key hedgii_backup_20261018_020000.zip.age ./restored
+rclone copy onedrive:hedgii-backups/hedgii_backup_20261018_020000_HOST.zip.age .
+bash scripts/decrypt.sh --identity hedgii.key hedgii_backup_20261018_020000_HOST.zip.age ./restored
 ```
 
 Without the script (on Windows for instance, with `.\age.exe`):

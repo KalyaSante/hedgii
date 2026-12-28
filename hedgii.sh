@@ -233,6 +233,14 @@ age_new_control_key() {
     return $rc
 }
 
+# Name of this machine for file names: letters, digits and "-" only
+archive_host() {
+    local host
+    host=$(hostname 2>/dev/null || uname -n) || host=""
+    host=$(printf '%s' "$host" | LC_ALL=C tr -c 'A-Za-z0-9-' '-' | cut -c1-63)
+    echo "${host:-unknown}"
+}
+
 # ---- Checksums of the age archives ----
 # Without the private key, this is how the server recognizes its archives later (hedgii verify).
 # One line per archive in sha256sum format, kept after retention removed the local copy.
@@ -1230,6 +1238,9 @@ execute_custom_commands() {
     return 0
 }
 
+# Sources that could not be collected entirely: the run goes on without them, but retention waits
+FAILED_SOURCES=()
+
 # Enhanced process_sources function to include custom commands
 process_sources_with_commands() {
     local staging_dir="$1"
@@ -1253,6 +1264,8 @@ process_sources_with_commands() {
 
         if copy_resource "$source" "$destination" "$description" "$staging_dir" "$i"; then
             success_count=$((success_count + 1))
+        else
+            FAILED_SOURCES+=("$source")
         fi
     done
 
@@ -1383,6 +1396,10 @@ encrypt_staging() {
 
     ENCRYPTED_FILE=""
     local encrypted_file="$backup_dir/hedgii_backup_${DATE}.${archive_extension}.${encryption}"
+    if [[ "$encryption" == "age" ]]; then
+        # With the machine: two servers can start within the same second and share a remote folder
+        encrypted_file="$backup_dir/hedgii_backup_${DATE}_$(archive_host).${archive_extension}.age"
+    fi
     local output_file="$encrypted_file"
     if [[ "$encryption" == "age" ]]; then
         # Never replace an existing archive (two runs within the same second)
@@ -1851,6 +1868,16 @@ hedgii_curl_run() {
 
     if smart_upload_to_cloud "$encrypted_file"; then
         mark_uploaded "$encrypted_file"
+        if [[ ${#FAILED_SOURCES[@]} -gt 0 ]]; then
+            # The older archives may be the only ones that hold the missing data (disk not mounted...)
+            hedgii_log "ERROR" "Backup sent but INCOMPLETE, ${#FAILED_SOURCES[@]} source(s) missing or not copied entirely: ${FAILED_SOURCES[*]}"
+            hedgii_log "WARN" "Retention suspended: no older backup is deleted until every source is back (or removed from the configuration)"
+            reconcile_uploaded_markers "$(get_backup_dir)" || true
+            warn_unsent_archives "$(get_backup_dir)"
+            duration=$((SECONDS - start_time))
+            hedgii_log "INFO" "SUMMARY status=incomplete duration=${duration}s size=$size destination=$destination file=$(basename "$encrypted_file")"
+            return 0
+        fi
         prune_local || true
         prune_remote || true
         duration=$((SECONDS - start_time))
@@ -2266,7 +2293,7 @@ hedgii_curl() {
 
     local backup_dir archive dest
     backup_dir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$CONFIG_FILE" 2>/dev/null || echo "")
-    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}".*.{gpg,age} 2>/dev/null | head -n1 || true)
+    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}"{.*.gpg,_*.age} 2>/dev/null | head -n1 || true)
     dest=$(jq -r '.settings.rclone_remote // .settings.onedrive_backup_dir // empty' "$CONFIG_FILE" 2>/dev/null || true)
 
     if [[ $rc -ne 0 ]]; then
