@@ -132,8 +132,8 @@ check "default install: age not installed" test ! -e /usr/local/bin/age
 
 # --- The doctor and the extra destinations ---
 mkdir "$TMP/main" "$TMP/cold"; printf '[test]\ntype = local\n' > /etc/hedgii/rclone.conf
-doctor() { # <every_days>
-    jq --arg t "$TMP" --argjson d "$1" '.settings += {sync_method: "rclone", rclone_remote: "test:\($t)/main/", extra_destinations: [{name: "cold", rclone_remote: "test:\($t)/cold/", every_days: $d, append_only: true}]}' "$CFG" > "$TMP/cfg"
+doctor() { # <every_days> [jq filter]
+    jq --arg t "$TMP" --argjson d "$1" '.settings += {sync_method: "rclone", rclone_remote: "test:\($t)/main/", extra_destinations: [{name: "cold", rclone_remote: "test:\($t)/cold/", every_days: $d, append_only: true}]}'" ${2:-}" "$CFG" > "$TMP/cfg"
     cat "$TMP/cfg" > "$CFG"; timeout 100 bash "$ROOT/scripts/hedgii-doctor.sh" > "$TMP/out" 2>&1 || true
 }
 doctor 7
@@ -141,6 +141,8 @@ check "doctor: extra destination shown" grep -q 'OK.*Extra destination cold.*nev
 check "doctor: no test file left there" test -z "$(ls -A "$TMP/cold")"
 doctor 0
 check "doctor: mistake reported" grep -q 'WARN.*Extra destination cold.*every_days' "$TMP/out"
+doctor 7 '| .extra_destinations = .settings.extra_destinations | del(.settings.extra_destinations)'
+check "doctor: misplaced setting reported" grep -q 'WARN.*settings.extra_destinations' "$TMP/out"
 
 [[ $fail -eq 0 ]] || { echo "---- last output ----"; tail -n 40 "$TMP/out"; }
 exit $fail

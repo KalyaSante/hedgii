@@ -113,7 +113,7 @@ section_config() {
     check "several rclone remotes: both copies sent" test -s "$REMOTE/$(last "$COLD")" -a "$(number "$COLD")" -eq 1
 
     refused() { # <label> <jq filter> <message>
-        repair_cold; rm -f "$REMOTE/"*; : > "$TMP/run.out"
+        repair_cold; rm -f "$REMOTE/"* "$BACKUPS/"*; : > "$TMP/run.out"
         write_config "$2"; run_rc hedgii validate-config
         check "$1: validate-config exits 1 (got $rc)" test "$rc" -eq 1
         check "$1: validate-config says why" logged "ERROR.*$3"
@@ -121,9 +121,13 @@ section_config() {
         check "$1: the main copy is sent all the same" test "$(number "$REMOTE")" -eq 1
         check "$1: the run ends in error (got $rc)" test "$rc" -eq 4
         check "$1: nothing sent there" test "$(number "$COLD")" -eq 0
+        run_rc hedgii prune
+        check "$1: the archive is kept, by hedgii prune too" test "$(number "$BACKUPS")" -eq 1
     }
     local d='.settings.extra_destinations'
     refused "not a list" "$d = ${d}[0]" "must be a list"
+    refused "at the root of the file" ".extra_destinations = $d | del($d)" "settings.extra_destinations"
+    refused "mistyped setting" ".settings.extra_destination = $d | del($d)" "extra_destination:.*settings.extra_destinations"
     refused "not an object" "$d = [\"cold\"]" "must be an object"
     refused "no name" "${d}[0] |= del(.name)" "name"
     refused "name with a slash" "${d}[0].name = \"../cold\"" "name"
@@ -170,6 +174,12 @@ section_schedule() {
     rm -f "$SENT"; expect "lost state" 1
     write_config '.settings.extra_destinations[0].every_days = 1'
     expect "every day, same day" 0; sent_days_ago 1; expect "every day, next day" 1
+    # Same name, other place: what was sent to the test bucket is not in the real one
+    write_config '.settings.extra_destinations[0].rclone_remote = "test:" + $tmp + "/real bucket/"'; : > "$TMP/run.out"; run_rc hedgii sync-status
+    check "other bucket, same name: never sent there" logged 'real bucket.*never sent'
+    backup; check "other bucket, same name: sent at once (got $rc)" test "$rc" -eq 0 -a "$(number "$TMP/real bucket")" -eq 1
+    backup; check "other bucket, same name: once" test "$(number "$TMP/real bucket")" -eq 1
+    write_config; rm -f "$SENT"
     # The state can't be written: sent again next time rather than never, and said
     rm -f "$SENT"; mkdir "$SENT"; backup
     check "state not writable: ERROR" logged "ERROR.*$SENT"
@@ -209,6 +219,14 @@ section_failures() {
     check "repaired: caught up with the archive of the day" test "$(names "$COLD")" = "$(last "$REMOTE")"
     check "repaired: nothing kept any more" test "$(number "$BACKUPS")" -eq 0 -a ! -e "$WAITING"
 
+    # Can't even be tried: remote removed from rclone.conf
+    rm -f "$SENT"; repair_cold; cp "$TMP/rclone.conf" "$TMP/rclone.ok"; write_config '.settings.extra_destinations[0].rclone_remote = "gone:" + $tmp + "/cold/"'; backup; one=$(last "$REMOTE")
+    check "remote missing: exits 4 (got $rc)" test "$rc" -eq 4
+    check "remote missing: the archive is kept" test "$(names "$BACKUPS")" = "$one"
+    run_rc hedgii prune; check "remote missing: by hedgii prune too" test "$(names "$BACKUPS")" = "$one"
+    printf '[gone]\ntype = local\n' >> "$TMP/rclone.conf"; backup; mv "$TMP/rclone.ok" "$TMP/rclone.conf"
+    check "remote back: sent, nothing kept (got $rc)" test "$rc" -eq 0 -a "$(number "$COLD")" -eq 1 -a "$(number "$BACKUPS")" -eq 0
+
     # The main one fails, the cold one works
     rm -f "$SENT"; repair_cold; write_config '.settings.rclone_remote = "test:" + $tmp + "/passphrase/x/"'; backup
     check "main copy fails: exits 4 (got $rc)" test "$rc" -eq 4
@@ -219,6 +237,7 @@ section_failures() {
     check "both fail: exits 4 (got $rc)" test "$rc" -eq 4
     check "both fail: said for the cold one" logged 'ERROR.*cold'
     check "both fail: said for the main one" logged 'ERROR.*Upload failed'
+    check "both fail: SUMMARY names the two" logged 'SUMMARY.*destination=rclone,cold '
     check "both fail: the archive is kept" test "$(number "$BACKUPS")" -eq 1
 
     # Two extra destinations: the first one fails, the second one is served
@@ -331,8 +350,6 @@ section_status() {
     check "status: names the archive that is waiting" logged "WARN.*cold.*$(last "$BACKUPS")"
     write_config '.settings.extra_destinations[0].every_days = 0'; : > "$TMP/run.out"; run_rc hedgii sync-status
     check "status: mistake in the configuration" logged 'ERROR.*cold.*every_days'
-    # hedgii-doctor reads /etc/hedgii: only checked here to rely on sync-status (tests/install.sh runs it)
-    check "doctor: covers the extra destinations" grep -q 'extra_destinations' "$ROOT/scripts/hedgii-doctor.sh"
 }
 
 # --- age mode: same thing, with its interruptible run ---

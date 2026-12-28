@@ -445,7 +445,7 @@ test_sync_clients() {
     fi
 
     # Extra destinations: Hedgii knows their state without sending anything (a test file would stay locked)
-    if jq -e '(.settings.extra_destinations // []) != []' "$CONFIG_FILE" >/dev/null 2>&1; then
+    if grep -qi 'extra.*dest' "$CONFIG_FILE" 2>/dev/null; then
         local line
         while IFS= read -r line; do
             if [[ "$line" == WARN:* || "$line" == ERROR:* ]]; then

@@ -454,24 +454,26 @@ Control Hedgii's behavior and sync options:
   that this server can't erase: see [Locked Second Copy](#-locked-second-copy-s3-object-lock). Without it, nothing changes
 
 ```json
-"extra_destinations": [
-  {
-    "name": "cold-archive",
-    "rclone_remote": "s3cold:my-bucket/my-server/",
-    "every_days": 7,
-    "storage_class": "GLACIER",
-    "append_only": true
-  }
-]
+"settings": {
+  "extra_destinations": [
+    {
+      "name": "cold-archive",
+      "rclone_remote": "s3cold:my-bucket/my-server/",
+      "every_days": 7,
+      "storage_class": "GLACIER",
+      "append_only": true
+    }
+  ]
+}
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `name` *(required)* | Letters, digits, `-` and `_`. Used in the logs, the notifications and the state files |
 | `rclone_remote` *(required)* | rclone remote and folder, always through rclone, whatever `sync_method` is. Not the folder of the main destination |
-| `every_days` *(required)* | Send when the last **successful** send is at least that many calendar days old. A server that was off catches up at its next backup |
+| `every_days` *(required)* | Send when the last **successful** send is at least that many calendar days old. A server that was off catches up at its next backup. A new `rclone_remote` is served at the next backup |
 | `storage_class` | S3 storage class (`GLACIER`...). Default: the one of the bucket or of the rclone remote |
-| `append_only` *(required)* | Must be `true`: no reading, listing or deleting there, ever. An ordinary second destination is not supported |
+| `append_only` *(required)* | Must be `true`: Hedgii never reads, lists or purges anything there. An ordinary second destination is not supported |
 
 An unknown option or a mistake is refused by `hedgii validate-config`. During a backup, the main copy is still sent and the run ends with exit code 4.
 
@@ -1022,11 +1024,11 @@ Hedgii neither creates nor configures it. Example with Scaleway:
 #### **2. Two keys**
 
 - **Deposit key**, for the servers. With a [bucket policy](https://www.scaleway.com/en/docs/object-storage/api-cli/bucket-policy/) that only allows it `s3:PutObject` on
-  `my-bucket/*`. ⚠️ An IAM permission such as `ObjectStorageObjectsWrite` is not enough: it also allows changing the retention rule of the bucket.
+  `my-bucket/*`. The policy must also name yourself and the restore key: what it doesn't allow is refused. ⚠️ An IAM permission such as `ObjectStorageObjectsWrite` is not enough: it also allows changing the retention rule of the bucket.
   One key can serve all the servers, each in its own folder.
 - **Restore key**, allowed to list, read and restore. It stays on your computer, **never on a server**.
 
-On the server, declare the remote in `/etc/hedgii/rclone.conf`. `provider` matters: Scaleway accepts 1,000 parts per file, and rclone sizes them accordingly.
+On the server, with rclone 1.60 or later (Ubuntu 22.04 and Debian 11 ship an older one, which fails), declare the remote in `/etc/hedgii/rclone.conf`. `provider` matters: Scaleway accepts 1,000 parts per file, and rclone sizes them accordingly.
 
 ```ini
 [s3cold]
@@ -1058,6 +1060,8 @@ Then as usual, see [Restoring a Backup](#️-restoring-a-backup). Try it once be
 
 - **Fake archives.** A compromised server can add archives, even under the name of an existing one. The real one is still there, as an older version:
   `rclone lsl --s3-versions` lists them all. Keep a long retention, and distrust what was sent after the intrusion.
+- **The bill.** With the deposit key, one can also choose a longer lock for the files one sends, billed until its end. Hedgii never does; revoke the key
+  after an intrusion.
 - **A leaked key or passphrase.** Nobody can withdraw these archives. In `gpg` mode the passphrase is on every server: prefer the [age mode](#-age-mode-post-quantum-public-keys)
   before the first send. Keep the old private keys and passphrases as long as the locked archives.
 - **Your own mistakes.** What is sent stays until the end of the lock, including personal data that somebody asks you to erase. Choose the retention accordingly.
@@ -1065,7 +1069,8 @@ Then as usual, see [Restoring a Backup](#️-restoring-a-backup). Try it once be
   bucket from your computer now and then.
 
 `hedgii verify` does not check this copy, since the server can't read it. rclone sends an MD5 with each upload, or with each part above 200 MB, that the
-storage compares with what it received. If the answer to a complete upload gets lost, it is sent again: a duplicate, billed twice, rather than a hole.
+storage compares with what it received. That is the only proof of arrival, since nothing can be read back: restore one now and then. When an upload fails,
+rclone may ask the storage to drop it, which the deposit key refuses; the lifecycle rule cleans up. If the answer to a complete upload gets lost, it is sent again: a duplicate, billed twice, rather than a hole.
 Large archives need some memory: about 4 × (size / 1000).
 
 State files in `backup_dir`: `hedgii_sent.*` (last send) and `hedgii_waiting.*` (archive not sent yet). If they are lost, the next backup is simply sent.
