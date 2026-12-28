@@ -95,9 +95,10 @@ for n in "${names[@]}"; do echo "$n" > "$INTL/$n"; done
 nl_name=$'new\nline.txt'
 echo "newline" > "$INTL/$nl_name"
 # rsync escapes some bytes of UTF-8 names (É, œ, 日...), which leaves invalid UTF-8 in its list: in a
-# UTF-8 locale, everything listed after such a name used to be left out without a word
-echo "last" > "$INTL/École.txt"; mkdir -p "$SRC2/zz"; echo "after" > "$SRC2/zz/after.txt"
-names+=("École.txt" "../zz/after.txt")
+# UTF-8 locale, these files, and everything in directories with such a name, used to be left out
+# without a word
+echo "accent" > "$INTL/École.txt"; mkdir -p "$SRC2/École"; echo "inside" > "$SRC2/École/inside.txt"
+names+=("École.txt" "../École/inside.txt")
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$INTL/app.sock"
 for fmt in tar.gz zip; do
     write_config "$fmt" "test:$REMOTE/" '.settings.staging_mode = "direct"'
@@ -122,7 +123,7 @@ for fmt in tar.gz zip; do
     hedgii curl || ko "backup with a latin1 name ($fmt)"
     check "$fmt, latin1 name in a UTF-8 locale: verify passes" env LANG=C.UTF-8 LC_ALL= bash "$ROOT/hedgii.sh" verify --local
 done
-rm -rf "$INTL" "$SRC2/zz"
+rm -rf "$INTL" "$SRC2/École"
 
 # verify streams tar.gz (no extra disk), needs the decrypted copy for zip and the download for
 # remote, and checks that space before starting (#31)

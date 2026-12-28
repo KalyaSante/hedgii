@@ -706,7 +706,7 @@ source_dry_run() {
     fi
     rmdir "$empty"
     # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
-    # In a UTF-8 locale, grep would take the list for a binary file and stop printing it there.
+    # In a UTF-8 locale, grep would take these lines for binary data and drop them without failing.
     LC_ALL=C grep -aE '^.{11}\|' <<<"$out" > "$list_file" || true
     sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.'
 }
