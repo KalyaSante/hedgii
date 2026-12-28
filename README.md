@@ -229,7 +229,7 @@ Define which files and directories to include in your backup:
 
 **Parameters:**
 - `source` *(string, required)*: Absolute path to file or directory to backup
-- `destination` *(string, required)*: Relative path in backup archive (no leading slash)
+- `destination` *(string, required)*: Relative path in backup archive (no leading slash). Give each source its own: a destination that goes through a symbolic link of another source (`web/uploads` when the site holds a link `uploads`) or leaves the archive (`../x`) can't be used, nor, in `direct` mode, one inside another source. The data is then saved in `hedgii_relocated/`, with an `[ERROR]` in the log and a note in the backup report
 - `description` *(string, required)*: Human-readable description for logs (kawaii emojis encouraged! ✨)
 
 **Notes:**

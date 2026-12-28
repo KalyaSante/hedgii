@@ -240,6 +240,48 @@ total=$(find "$BACKUPS" -name 'hedgii_backup_*.gpg' | wc -l)
 check "retention keeps 2 uploaded archives (got $uploaded)" test "$uploaded" -eq 2
 check "retention keeps the non-uploaded archive (got $total total)" test "$total" -eq 3
 
+# A destination inside another source, through one of its symbolic links, or with "..": the data used to
+# be missing from the archive, without a word, and to be written into the live files
+LIVE="$TMP/live"; mkdir -p "$LIVE/site/api" "$LIVE/elsewhere" "$LIVE/photos" "$LIVE/api" "$LIVE/media"
+echo index > "$LIVE/site/index.html"; echo old > "$LIVE/site/api/old.txt"; echo api > "$LIVE/api/new.txt"
+echo media > "$LIVE/media/clip.txt"; echo single > "$LIVE/single.conf"
+ln -s "$LIVE/elsewhere" "$LIVE/site/uploads"; ln -s ../elsewhere "$LIVE/site/media"
+for i in 1 2 3; do echo "photo $i" > "$LIVE/photos/$i.jpg"; done
+live_state() { (cd "$LIVE" && find . | sort && find . -type f -exec sha256sum {} + | sort); }
+live_state > "$TMP/live.before"
+for mode in copy direct; do for fmt in tar.gz zip; do
+    label="$mode $fmt, destination inside another source"
+    write_config "$fmt" "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [
+        {source: \"$LIVE/site\", destination: \"web\", description: \"Site\"},
+        {source: \"$LIVE/photos\", destination: \"web/uploads\", description: \"Photos\"},
+        {source: \"$LIVE/media\", destination: \"web/media\", description: \"Media\"},
+        {source: \"$LIVE/api\", destination: \"web/api\", description: \"API\"},
+        {source: \"$LIVE/single.conf\", destination: \"../outside.conf\", description: \"One file\"}]
+        | .custom_commands[0].output_file = \"../dump.sql\""
+    : > "$HEDGII_LOG_FILE"
+    hedgii curl || ko "$label: first run"
+    sleep 1; rc=0; hedgii curl || rc=$?   # the first one used to leave links in the live files
+    check "$label: curl exits 0 (got $rc)" test "$rc" -eq 0
+    out="$TMP/restore-inside-$mode-$fmt"
+    rc=0; bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive "$fmt")" "$out" >>"$TMP/run.out" 2>&1 || rc=$?
+    check "$label: restored (got $rc)" test "$rc" -eq 0
+    check "$label: every photo is there" test "$(find "$out" -name '[123].jpg' | wc -l)" -eq 3
+    check "$label: the nested directory is there" test "$(find "$out" -name new.txt | wc -l)" -eq 1 -a "$(find "$out" -name old.txt | wc -l)" -eq 1
+    check "$label: the one behind a relative link too" test "$(find "$out" -name clip.txt | wc -l)" -eq 1
+    check "$label: \"..\" destinations are there" test "$(find "$out" -name single.conf -o -name dump.sql | wc -l)" -eq 2
+    check "$label: live files untouched" diff "$TMP/live.before" <(live_state)
+    check "$label: nothing written next to staging" test ! -e "$TMP/outside.conf" -a ! -e "$TMP/dump.sql"
+    check "$label: ERROR says where the photos are" grep -q "\[ERROR\].*web/uploads.*hedgii_relocated" "$HEDGII_LOG_FILE"
+    check "$label: the report too" grep -q "$LIVE/photos.*hedgii_relocated" "$out/hedgii_backup_report.txt"
+    check "$label: verify passes" hedgii verify --local
+done; done
+# In direct mode, a destination already taken by a command can't be a link to the source
+write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .custom_commands[0].output_file = \"first/extra.txt\""
+sleep 1; hedgii curl || ko "direct, destination taken by a command"
+bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-taken" >>"$TMP/run.out" 2>&1
+check "direct, destination taken by a command: the source is in the archive" test "$(find "$TMP/restore-taken" -name first.txt | wc -l)" -eq 1 -a -f "$TMP/restore-taken/first/extra.txt"
+rm -rf "$LIVE"
+
 # Remote retention stays in its folder: the ones below may belong to other servers
 mkdir -p "$REMOTE/other-server/deep"
 for f in "$REMOTE" "$REMOTE/other-server" "$REMOTE/other-server/deep"; do
