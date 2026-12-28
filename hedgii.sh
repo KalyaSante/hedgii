@@ -1194,6 +1194,10 @@ copy_resource() {
         return 1
     fi
 
+    # A file sent to "configs/" goes into this directory and keeps its name
+    if [[ ! -d "$source" && "$dest_relative" == */ ]]; then
+        dest_relative+="$(basename "$source")"
+    fi
     local linked=""
     [[ -d "$source" && "$(get_staging_mode)" == "direct" ]] && linked=1
     choose_destination "$staging_dir" "$dest_relative" "source_$source_index/$(basename "$source")" "$source" "$linked"
@@ -1665,13 +1669,19 @@ encrypt_staging() {
         if ! { (cd "$staging_dir" && find . -mindepth 1 ! -type l -print0) \
             && find "$staging_dir.lists" -maxdepth 1 -name '*.list' -exec cat {} +; } > "$file_list"; then
             hedgii_log "ERROR" "Cannot write the list of files to archive in $staging_dir.lists (disk full?)" >&2
+            rm -f "$output_file"
             return 1
         fi
     fi
 
     local archiver archiver_err
     local -a status=()
-    archiver_err=$(run_mktemp)
+    if ! archiver_err=$(run_mktemp); then
+        # Without it the archiver doesn't even start, and an empty archive would look fine
+        hedgii_log "ERROR" "Cannot create a temporary file (disk full?), nothing archived" >&2
+        rm -f "$output_file"
+        return 1
+    fi
     # PIPESTATUS tells which side failed. The { } || true keeps set -e from exiting before it is read.
     if [[ "$archive_extension" == "zip" ]]; then
         archiver="zip"
@@ -2224,11 +2234,8 @@ default_remote_archive() { # <non-empty when a private key is given>
                 echo "$name"
                 return 0
             fi
-            # Machine renamed since? Better the newest archive than none, but say it
-            name=$(newest_remote_archive 'hedgii_backup_*.gpg') || return 1
-            hedgii_log "WARN" "No archive of this machine ($host) on the remote, checking the newest one: $name" >&2
-            echo "$name"
-            return 0
+            hedgii_log "ERROR" "No archive of this machine ($host) on $(get_rclone_remote). If it was renamed since its last backup: hedgii verify --archive NAME" >&2
+            return 1
         fi
         file=$(checksums_file)
         [[ ! -r "$file" ]] || name=$(tail -n1 "$file" | awk '{ print $2 }')

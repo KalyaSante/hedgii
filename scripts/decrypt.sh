@@ -147,7 +147,8 @@ if [[ -z "$(find "$OUTPUT_DIR" -mindepth 1 -print -quit)" ]]; then
     fail "Extraction produced no files in $OUTPUT_DIR"
 fi
 
-REPORT=$(find "$OUTPUT_DIR" -name hedgii_backup_report.txt -print -quit)
+# At the root only: a source may hold the report of an older restore
+REPORT=$(find "$OUTPUT_DIR/" -maxdepth 1 -name hedgii_backup_report.txt -print -quit)
 if [[ -n "$REPORT" ]]; then
     EXPECTED=$(sed -n 's/^Total files: *\([0-9][0-9]*\).*/\1/p' "$REPORT" | head -1)
     ACTUAL=$(find "$OUTPUT_DIR" -type f | wc -l)

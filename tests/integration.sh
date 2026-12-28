@@ -329,6 +329,25 @@ for mode in copy direct; do
     check "$mode, destination that looks like an option: in the archive, at its place" test -f "$TMP/restore-dash-$mode/-first/nested/first.txt"
 done
 
+# Single files with a trailing slash: the directory they go to, not their new name
+mkdir "$TMP/confs"; for i in 1 2 3; do echo "conf $i" > "$TMP/confs/$i.conf"; done
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [range(1; 4) | {source: \"$TMP/confs/\\(.).conf\", destination: \"configs/\", description: \"File\"}]"
+    sleep 1; hedgii curl || ko "$mode, several files to one directory"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-files-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, several files to one directory: all there, with their names" diff -r "$TMP/confs" "$TMP/restore-files-$mode/configs"
+done
+
+# No usable temporary directory when archiving: a failure, not an empty archive
+printf '#!/bin/sh\n[ $# -eq 0 ] || case "$*" in "-p "*) ;; *) exec "%s" "$@" ;; esac\n[ -e "%s/collected" ] && { echo "mktemp: No space left on device" >&2; exit 1; }\nexec "%s" "$@"\n' "$(command -v mktemp)" "$TMP" "$(command -v mktemp)" > "$TMP/fakebin/mktemp"
+printf '#!/bin/sh\ntouch "%s/collected"; exec "%s" "$@"\n' "$TMP" "$(command -v du)" > "$TMP/fakebin/du"; mv "$TMP/fakebin/tar" "$TMP/fake-tar"; chmod +x "$TMP/fakebin/"*
+for fmt in tar.gz zip; do
+    rm -f "$TMP/collected"; write_config "$fmt" "test:$REMOTE/"; before=$(newest_archive "$fmt"); sleep 1
+    rc=0; PATH="$TMP/fakebin:$PATH" bash "$ROOT/hedgii.sh" curl >>"$TMP/run.out" 2>&1 || rc=$?
+    check "$fmt, no temporary directory left: exits 3, no archive (got $rc)" test "$rc" -eq 3 -a "$(newest_archive "$fmt")" = "$before"
+done
+rm -f "$TMP/fakebin/mktemp" "$TMP/fakebin/du"; mv "$TMP/fake-tar" "$TMP/fakebin/tar"
+
 # Direct mode keeps its file lists next to staging, in a shared directory: nobody else can prepare them
 mkdir "$TMP/shared"; chmod 1777 "$TMP/shared"
 write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .settings.staging_dir = \"$TMP/shared/st\" | .custom_commands[0].command = \"stat -c '%a %n' $TMP/shared/st.*; echo x\" | .custom_commands[0].output_file = \"modes.txt\""

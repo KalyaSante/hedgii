@@ -1023,6 +1023,16 @@ check_incomplete() { # <age|gpg>
     prepare "$silent"; run_rc hedgii curl
     refute "$enc, empty output: no advice that would hide failures" logged 'if it.s normal: "require_output": false'
 
+    # A source that holds an old restore has a report too: decrypt.sh reads the one of the archive
+    prepare "$source"; mkdir -p "$SRC/0-old" "$SRC/zz-old"; echo "Total files: 1" | tee "$SRC/0-old/hedgii_backup_report.txt" "$SRC/zz-old/hedgii_backup_report.txt" >/dev/null
+    run_rc hedgii curl; made=$(newest "$enc"); : > "$TMP/run.out"
+    # (tmpfs lists the last created first: the old reports come before the good one)
+    restored=$(mktemp -d /dev/shm/hedgii-test.XXXXXX)
+    if [[ $enc == age ]]; then run_rc bash "$ROOT/scripts/decrypt.sh" --identity "$KEYS/main.key" "$made" "$restored"
+    else run_rc bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$made" "$restored"; fi
+    check "$enc, source with an old report: decrypt.sh still says INCOMPLETE" logged "INCOMPLETE"
+    rm -rf "$SRC/0-old" "$SRC/zz-old" "$restored"
+
     # Pruning by hand is not a way around
     prepare "$source"; run_rc hedgii curl; : > "$TMP/run.out"
     run_rc hedgii prune
@@ -1085,10 +1095,11 @@ EOF
     cp "$archive" "$REMOTE/hedgii_backup_29991231_000000_other.$suffix"; cp "$REMOTE/$(basename "$archive")" "$TMP/saved"; truncate -s 100 "$REMOTE/$(basename "$archive")"
     run_rc hedgii verify --remote; check "gpg mode, shared folder: verify checks the archive of this machine (got $rc)" test "$rc" -eq 6
     cp "$TMP/saved" "$REMOTE/$(basename "$archive")"; rm "$REMOTE"/hedgii_backup_29991231_*
-    # Renamed machine: its archives are still found, with a warning
+    # No archive of this machine on the remote: never a success, even if those of others are fine
     mkdir "$TMP/renamed"; printf '#!/bin/sh\necho new-name\n' > "$TMP/renamed/hostname"; chmod +x "$TMP/renamed/hostname"; : > "$TMP/run.out"
-    run_rc env PATH="$TMP/renamed:$PATH" bash "$ROOT/hedgii.sh" verify --remote; check "gpg mode, renamed machine: verify exits 0 (got $rc)" test "$rc" -eq 0
-    check "gpg mode, renamed machine: WARN" logged 'WARN.*new-name'
+    run_rc env PATH="$TMP/renamed:$PATH" bash "$ROOT/hedgii.sh" verify --remote; check "gpg mode, only archives of other machines: verify exits 6 (got $rc)" test "$rc" -eq 6
+    check "gpg mode, only archives of other machines: says how to check one (renamed machine)" logged 'ERROR.*new-name.*--archive'
+    run_rc env PATH="$TMP/renamed:$PATH" bash "$ROOT/hedgii.sh" verify --remote --archive "$(basename "$archive")"; check "gpg mode, renamed machine: --archive works (got $rc)" test "$rc" -eq 0
     # The second archive of the same second is one of ours too, web-1 is not web
     local me; me=$(hostname | tr -c 'A-Za-z0-9\n-' '-')
     cp "$TMP/passphrase" "$REMOTE/hedgii_backup_29991231_000000_$me-1.$suffix"; cp "$TMP/saved" "$REMOTE/hedgii_backup_29991230_000000_${me}_2.$suffix"; : > "$TMP/run.out"
