@@ -188,6 +188,8 @@ for fmt in tar.gz zip; do
     echo "rotated soon" > "$SRC1/nested/rotated.log"
     # Removes the file after the dry run listed it, right before the real archiver reads it
     printf '#!/bin/sh\nrm -f "%s"\nexec "%s" "$@"\n' "$SRC1/nested/rotated.log" "$(command -v "$archiver")" > "$TMP/vanishbin/$archiver"
+    # tar translates its messages: hide the ones Hedgii would not understand, as on a French server
+    [[ "$archiver" == tar ]] && sed -i '1a [ "$LC_ALL" = C ] || exec 2>/dev/null' "$TMP/vanishbin/tar"
     chmod +x "$TMP/vanishbin/$archiver"
     write_config "$fmt" "test:$REMOTE/" '.settings.staging_mode = "direct"'
     : > "$HEDGII_LOG_FILE"
@@ -267,6 +269,17 @@ uploaded=$(find "$BACKUPS" -name 'hedgii_backup_*.gpg.uploaded' | wc -l)
 total=$(find "$BACKUPS" -name 'hedgii_backup_*.gpg' | wc -l)
 check "retention keeps 2 uploaded archives (got $uploaded)" test "$uploaded" -eq 2
 check "retention keeps the non-uploaded archive (got $total total)" test "$total" -eq 3
+
+# Remote retention stays in its folder: the ones below may belong to other servers
+mkdir -p "$REMOTE/other-server/deep"
+for f in "$REMOTE" "$REMOTE/other-server" "$REMOTE/other-server/deep"; do
+    echo old > "$f/hedgii_backup_20200101_000000.tar.gz.gpg"; touch -d '2020-01-01' "$f/hedgii_backup_20200101_000000.tar.gz.gpg"
+done
+write_config tar.gz "test:$REMOTE/" '.retention = {local_keep_last: 9, local_keep_days: 9, remote_keep_days: 30}'
+check "prune with remote_keep_days exits 0" hedgii prune
+check "remote retention deletes the old archive of its own folder" test ! -e "$REMOTE/hedgii_backup_20200101_000000.tar.gz.gpg"
+check "remote retention leaves the archives of the subfolders" test -e "$REMOTE/other-server/hedgii_backup_20200101_000000.tar.gz.gpg" -a -e "$REMOTE/other-server/deep/hedgii_backup_20200101_000000.tar.gz.gpg"
+write_config tar.gz "test:$REMOTE/"
 
 # verify: healthy archive passes, truncated archive fails
 check "verify --local passes on a healthy archive" hedgii verify --local
