@@ -1138,13 +1138,14 @@ encrypt_staging() {
     else
         archiver="tar"
         hedgii_log "INFO" "🦔 Creating TAR.GZ archive..." >&2
+        # LC_ALL=C: the messages of tar are counted below, and it translates them in other locales
         { if [[ -n "$file_list" ]]; then
             # Direct mode reads live files listed earlier: one that vanished since (rotated log)
             # or can't be read is reported and left out instead of failing the archive
-            tar -czf - -C "$staging_dir" --no-recursion --null --verbatim-files-from --ignore-failed-read \
+            LC_ALL=C tar -czf - -C "$staging_dir" --no-recursion --null --verbatim-files-from --ignore-failed-read \
                 -T "$file_list" 2>>"$archiver_err"
           else
-            tar -czf - -C "$staging_dir" . 2>>"$archiver_err"
+            LC_ALL=C tar -czf - -C "$staging_dir" . 2>>"$archiver_err"
           fi | gpg --symmetric --cipher-algo AES256 --batch --yes \
                 --passphrase-file "$passphrase_file" \
                 --output "$encrypted_file" 2>>"$LOG_FILE"
@@ -1294,7 +1295,9 @@ prune_remote() {
         "rclone")
             local remote
             remote=$(jq -r '.settings.rclone_remote // "onedrive:hedgii-backups/"' "$CONFIG_FILE")
-            local args=(--min-age "${days}d" --include 'hedgii_backup_*')
+            # Leading "/": this folder only. rclone delete is recursive, and the subfolders may belong to
+            # other servers.
+            local args=(--min-age "${days}d" --include '/hedgii_backup_*')
             [[ "$mode" == "dry-run" ]] && args+=(--dry-run)
             hedgii_log "INFO" "Remote retention: deleting backups older than ${days} days on $remote"
             hedgii_rclone delete "$remote" "${args[@]}" || hedgii_log "WARN" "Remote retention failed"
