@@ -156,6 +156,15 @@ section_config() {
         check "encryption = $mode: no archive" unchanged
     done
 
+    # A mistyped setting leaves the gpg mode: say it
+    for mode in '.settings.encrypton = "age" | del(.settings.encryption)' '.encryption = "age" | del(.settings.encryption, .settings.age_recipients_file)'; do
+        write_config tar.gz "$mode | .settings.encrypt_passphrase_file = (\$tmp + \"/passphrase\")"; : > "$TMP/run.out"
+        run_rc hedgii validate-config
+        check "misplaced setting: validate-config shows the gpg mode" logged 'Encryption: gpg'
+        check "misplaced setting: WARN" logged 'WARN.*settings\.encryption'
+    done
+    write_config tar.gz; : > "$TMP/run.out"; run_rc hedgii validate-config
+    refute "right setting: no WARN about it" logged 'WARN.*settings\.encryption'
     # Harmless variations are accepted
     write_config tar.gz
     { printf '# main\r\n\r\n  %s \r\n' "$(cat "$KEYS/main.pub")"; printf '\t%s' "$(cat "$KEYS/spare.pub")"; } > "$TMP/recipients.txt"
@@ -255,7 +264,8 @@ EOF
     local fmt
     for fmt in tar.gz zip; do
         write_config "$fmt"
-        run_rc env PATH="$spy/bin:$PATH" bash -x "$ROOT/hedgii.sh" curl
+        # The caller may already export variables of the same name: bash would export the new values too
+        run_rc env PATH="$spy/bin:$PATH" AGE_IDENTITY=x AGE_CONTROL_RECIPIENT=x bash -x "$ROOT/hedgii.sh" curl
         check "$fmt: curl exits 0 (got $rc)" test "$rc" -eq 0
     done
     local keys; keys=$(sort -u "$spy/generated" | wc -l)
@@ -353,6 +363,16 @@ EOF
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
     check "tar.gz cut short with exit code 0: curl exits 3 (got $rc)" test "$rc" -eq 3
     check "tar.gz cut short with exit code 0: nothing kept" unchanged
+    # Altered right after its control (bad disk, bad RAM): the recorded checksum is the one of the archive
+    # that was decrypted, so verify sees it
+    rm -f "$fake/"*
+    printf '#!/bin/bash\n[[ "$1" == *.partial ]] && printf X >> "$1"\nexec "%s" "$@"\n' "$(command -v sync)" > "$fake/sync"; chmod +x "$fake/sync"
+    write_config tar.gz '.retention = {local_keep_last: 99}'; sleep 1
+    run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+    check "altered after its control: the run itself saw nothing (got $rc)" test "$rc" -eq 0
+    run_rc hedgii verify --local
+    check "altered after its control: verify exits 6 (got $rc)" test "$rc" -eq 6
+    rm -f "$fake/"* "$(newest)" "$(newest).uploaded"
     # Config switched from gpg to age while the backup runs: the public keys were never loaded
     rm -f "$fake/"*
     write_config tar.gz "$AGGRESSIVE"; cp "$HEDGII_CONFIG_FILE" "$TMP/age.json"
@@ -437,7 +457,26 @@ section_upload() {
     : > "$TMP/run.out"
     check "upload failure: peek lists the .age archive as never uploaded" hedgii peek
     check "upload failure: peek names it" logged "never uploaded.*$(basename "$archive")"
+    # rclone says yes, but the remote holds half a file
+    printf '#!/bin/bash\nfor a; do if [[ "$a" == copy ]]; then for f; do [[ -f "$f" && "$f" == *.age ]] && head -c 1000 "$f" > "%s/${f##*/}"; done; exit 0; fi; done\nexec "%s" "$@"\n' "$REMOTE" "$real" > "$fake/rclone"
+    sleep 1; : > "$TMP/run.out"
+    run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+    check "truncated upload: curl exits 4 (got $rc)" test "$rc" -eq 4
+    check "truncated upload: not marked as uploaded" test ! -e "$(newest).uploaded"
+    check "truncated upload: said" logged 'incomplete'
+    # Left by an interrupted upload under the final name (rclone before 1.63 has no temporary name): the
+    # next run must not take it for the archive, and then delete the only good copy
+    local good_age good_gpg="$BACKUPS/hedgii_backup_20260102_000000.zip.gpg"
+    good_age=$(newest); echo "a complete gpg archive" > "$good_gpg"; echo "a compl" > "$REMOTE/${good_gpg##*/}"
+    write_config tar.gz '.retention = {local_keep_last: 0, local_keep_days: 0}'; : > "$TMP/run.out"; sleep 1
+    run_rc hedgii curl
+    check "after a truncated upload: next run exits 0 (got $rc)" test "$rc" -eq 0
+    check "after a truncated upload: the good local .age copy is kept" test -s "$good_age" -a ! -e "$good_age.uploaded"
+    check "after a truncated upload: the good local .gpg copy is kept" test -s "$good_gpg" -a ! -e "$good_gpg.uploaded"
+    check "after a truncated upload: WARN names the file" logged "WARN.*$(basename "$good_age").*incomplete"
+    check "after a truncated upload: verify of this archive exits 6" bash -c '! bash "$1/hedgii.sh" verify --remote --archive "$2" >/dev/null 2>&1' _ "$ROOT" "$(basename "$good_age")"
     # Copied by hand: the next run recognizes it
+    archive="$good_age"
     cp "$archive" "$REMOTE/"
     write_config tar.gz
     run_rc hedgii curl
@@ -473,11 +512,12 @@ while alive(p.pid) and time.time() < end: time.sleep(0.1)
 print(rc, alive(p.pid))
 if alive(p.pid): os.killpg(p.pid, signal.SIGKILL)
 PY
-    slow() { # <encrypt|control|collect>: raises the flag then hangs at that step
+    slow() { # <encrypt|control|collect|upload>: raises the flag then hangs at that step
         rm -f "$fake/"* "$TMP/flag"
         case "$1" in
             encrypt) printf '#!/bin/sh\nfor a; do [ "$a" = -o ] && { head -c 100 > /dev/null; "%s" "$@" < /dev/null; touch "%s"; exec sleep 60; }; done\nexec "%s" "$@"\n' "$REAL_AGE" "$TMP/flag" "$REAL_AGE" > "$fake/age" ;;
             control) printf '#!/bin/sh\n[ "$1" = -d ] && { touch "%s"; exec sleep 60; }\nexec "%s" "$@"\n' "$TMP/flag" "$REAL_AGE" > "$fake/age" ;;
+            upload) printf '#!/bin/bash\nfor a; do if [[ "$a" == copy ]]; then for f; do [[ -f "$f" && "$f" == *.age ]] && head -c 1000 "$f" > "%s/${f##*/}"; done; touch "%s"; exec sleep 60; fi; done\nexec "%s" "$@"\n' "$REMOTE" "$TMP/flag" "$(command -v rclone)" > "$fake/rclone" ;;
             collect) printf '#!/bin/sh\ncase " $* " in *" --dry-run "*) exec "%s" "$@" ;; esac\ntouch "%s"\nexec sleep 60\n' "$(command -v rsync)" "$TMP/flag" > "$fake/rsync" ;;
         esac
         chmod +x "$fake/"*
@@ -507,6 +547,28 @@ PY
         [[ ! -s "$KEYS/spy" ]] || refute "$label: no control key on disk" grep -rqFf "$KEYS/spy" "$TMP" /dev/shm --exclude-dir=keys
         rm -f "$KEYS/spy"
     done; done; done
+    # During the upload: the archive is complete, it stays here as "never uploaded" and survives the next run
+    local archive
+    slow upload; write_config tar.gz '.retention = {local_keep_last: 0, local_keep_days: 0}'
+    result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "TERM during the upload: exits 143 (got $result)" test "$result" = "143 0"
+    archive=$(newest); sleep 1
+    run_rc hedgii curl; check "TERM during the upload: next run exits 0 (got $rc)" test "$rc" -eq 0
+    check "TERM during the upload: the good local copy survives the next run" bash -c '[[ ! -e "$1.uploaded" ]] && age -d -i "$2" "$1" | tar -tzf - >/dev/null' _ "$archive" "$KEYS/main.key"
+    # A custom command that ignores SIGTERM can't keep the run, or its lock, alive
+    rm -f "$fake/"* "$TMP/flag"; mkdir -p "$fake"
+    write_config tar.gz '.custom_commands[0].command = "trap \"\" TERM; touch \($tmp)/flag; while :; do sleep 1; done"'
+    result=$(OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "command ignoring TERM: exits 143, nothing left (got $result)" test "$result" = "143 0"
+    check "command ignoring TERM: lock released" flock -n "$HEDGII_LOCK_FILE" true
+    check "command ignoring TERM: staging removed" no_staging
+    # Right when the staging directory is created
+    printf '#!/bin/bash\nout=$("%s" "$@") || exit $?; echo "$out"\n[[ "$*" == *staging.X* ]] && { touch "%s"; sleep 1; }\nexit 0\n' "$(command -v mktemp)" "$TMP/flag" > "$fake/mktemp"; chmod +x "$fake/mktemp"; rm -f "$TMP/flag"
+    write_config tar.gz
+    result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM group "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "TERM while staging is created: exits 143 (got $result)" test "$result" = "143 0"
+    check "TERM while staging is created: staging removed" no_staging
+    sleep 1
     # What a killed run leaves behind is not a backup, and the next run removes it
     slow encrypt
     write_config tar.gz
@@ -574,6 +636,20 @@ section_verify() {
     check "newest archive found on the remote" hedgii verify --remote
     check "newest archive found locally" hedgii verify --local
     check "verify leaves no temp dir" no_staging
+    # Remote folder shared with another server: check the latest archive of this one
+    local foreign mine; mine=$(tail -n1 "$BACKUPS/hedgii_checksums.sha256" | cut -d' ' -f3)
+    foreign="hedgii_backup_29991231_000000.${mine#*.}"
+    cp "$REMOTE/$mine" "$REMOTE/$foreign"; : > "$TMP/run.out"
+    check "shared remote: verify checks the latest archive of this machine" hedgii verify --remote
+    check "shared remote: and names it" logged "SUMMARY verify=success source=remote archive=$mine"
+    : > "$TMP/run.out"
+    check "shared remote: with the private key, the newest of all" hedgii verify --remote --identity "$KEYS/main.key"
+    check "shared remote: and names it (full check)" logged "SUMMARY verify=success source=remote archive=$foreign"
+    # Its latest archive disappeared from the remote: older ones being fine is not enough
+    mv "$REMOTE/$mine" "$TMP/moved"
+    run_rc hedgii verify --remote
+    check "latest archive missing on the remote: exits 6 (got $rc)" test "$rc" -eq 6
+    mv "$TMP/moved" "$REMOTE/$mine"; rm "$REMOTE/$foreign"
     # Checksum check: no download on disk, so no space needed
     write_config zip '.settings.min_free_space_ratio = 1e18'
     check "verify --remote needs no free space without a key" hedgii verify --remote
@@ -706,6 +782,14 @@ EOF
     done; done
     check "gpg mode never calls age" test ! -e "$TMP/age.calls"
     check "gpg mode writes no checksums file" test ! -e "$BACKUPS/hedgii_checksums.sha256"
+    # Another server, already in age mode, shares the remote folder: verify still checks a .gpg archive
+    cp "$TMP/passphrase" "$REMOTE/hedgii_backup_29991231_000000.tar.gz.age"; : > "$TMP/run.out"
+    check "gpg mode: verify ignores the .age archives of another server" hedgii verify --remote
+    check "gpg mode: and checks its latest .gpg archive" logged "SUMMARY verify=success source=remote archive=$(basename "$archive")"
+    rm "$REMOTE/hedgii_backup_29991231_000000.tar.gz.age"
+    # Transition: the server is now in age mode, no .age archive yet
+    write_config tar.gz '.settings.encrypt_passphrase_file = ($tmp + "/passphrase")'
+    check "age mode, no .age archive yet: verify decrypts the latest .gpg one" hedgii verify --remote
     # Transition: the server is now in age mode, its last .gpg archives stay verifiable
     write_config tar.gz '.settings.encrypt_passphrase_file = ($tmp + "/passphrase")'
     check "age mode: verify still decrypts a .gpg archive" hedgii verify --local --archive "$(basename "$(newest tar.gz.gpg)")"

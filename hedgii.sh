@@ -9,6 +9,7 @@ umask 077
 STAGING_DIR=""
 ENCRYPTED_FILE=""
 AGE_PARTIAL=""      # age archive being written, not validated yet
+unset AGE_IDENTITY  # if the caller exports it, bash would also export the key assigned below
 AGE_IDENTITY=""     # age private key in use (control key, or the one given to verify): memory only
 INTERRUPTIBLE=""    # set in the backup process of the age mode (see run_interruptible)
 cleanup_on_exit() {
@@ -701,6 +702,25 @@ upload_with_onedrive() {
     return 1
 }
 
+# Size in bytes of a file on the remote. Empty when it's missing or when the backend can't tell.
+remote_file_size() {
+    local remote size
+    remote=$(get_rclone_remote)
+    size=$(hedgii_rclone lsf --format s "${remote%/}/$1" 2>/dev/null | head -n1) || size=""
+    [[ "$size" =~ ^[0-9]+$ ]] && echo "$size"
+    return 0
+}
+
+# Fails when the remote copy of <local archive> is known to have another size: interrupted upload
+# (rclone before 1.63 writes directly under the final name), full remote...
+remote_copy_complete() {
+    local archive="$1" remote_size="$2" local_size
+    local_size=$(stat -c %s "$archive")
+    [[ "$remote_size" =~ ^[0-9]+$ && "$remote_size" != "$local_size" ]] || return 0
+    hedgii_log "WARN" "The remote copy of $(basename "$archive") is incomplete ($remote_size bytes instead of $local_size)"
+    return 1
+}
+
 # Upload using rclone
 upload_with_rclone() {
     local encrypted_file="$1"
@@ -728,7 +748,8 @@ upload_with_rclone() {
 
             # Verify upload
             local filename=$(basename "$encrypted_file")
-            if hedgii_rclone ls "${rclone_remote%/}/$filename" >/dev/null 2>&1; then
+            if hedgii_rclone ls "${rclone_remote%/}/$filename" >/dev/null 2>&1 \
+                && { [[ "$filename" != *.age ]] || remote_copy_complete "$encrypted_file" "$(remote_file_size "$filename")"; }; then
                 hedgii_log "INFO" "Upload verified on remote"
                 return 0
             else
@@ -896,7 +917,7 @@ source_dry_run() {
     fi
     rmdir "$empty"
     # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
-    # In a UTF-8 locale, grep would take the list for a binary file and stop printing it there.
+    # In a UTF-8 locale, grep would take these lines for binary data and drop them without failing.
     LC_ALL=C grep -aE '^.{11}\|' <<<"$out" > "$list_file" || true
     sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.'
 }
@@ -1305,6 +1326,11 @@ encrypt_stream() {
 validate_age_archive() {
     local partial="$1" final="$2" sum
     local -a status=()
+    # Before the decryption: if the file changes after its control, the checksum tells it
+    if ! sum=$(file_sha256 "$partial"); then
+        hedgii_log "ERROR" "Cannot compute the checksum of the archive" >&2
+        return 1
+    fi
     if [[ "$final" == *.tar.gz.age ]]; then
         { age_decrypt "$partial" 2>>"$LOG_FILE" | tar -tzf - >/dev/null 2>>"$LOG_FILE"
           status=("${PIPESTATUS[@]}"); } || true
@@ -1326,7 +1352,7 @@ validate_age_archive() {
         hedgii_log "ERROR" "Cannot flush the archive to disk" >&2
         return 1
     fi
-    if ! sum=$(file_sha256 "$partial") || ! record_checksum "$(basename "$final")" "$sum"; then
+    if ! record_checksum "$(basename "$final")" "$sum"; then
         hedgii_log "ERROR" "Cannot record the checksum of the archive in $(checksums_file)" >&2
         return 1
     fi
@@ -1522,11 +1548,16 @@ reconcile_uploaded_markers() {
     done < <(list_archives "$backup_dir")
     [[ ${#unmarked[@]} -gt 0 ]] || return 0
 
-    remote_list=$(hedgii_rclone lsf "$(get_rclone_remote)" --files-only --include 'hedgii_backup_*' 2>/dev/null) || return 0
+    # "size;name" lines. The size matters: once marked, the local copy can be deleted by retention.
+    remote_list=$(hedgii_rclone lsf "$(get_rclone_remote)" --files-only --include 'hedgii_backup_*' --format sp --separator ';' 2>/dev/null) || return 0
+    local entry
     for f in "${unmarked[@]}"; do
-        if grep -Fxq "$(basename "$f")" <<<"$remote_list"; then
+        entry=$(grep -F ";$(basename "$f")" <<<"$remote_list" | grep -Ex "[^;]*;$(basename "$f" | sed 's/[.]/\\./g')") || continue
+        if remote_copy_complete "$f" "${entry%%;*}"; then
             mark_uploaded "$f"
             hedgii_log "INFO" "Found on remote, marked as uploaded: $(basename "$f")"
+        else
+            hedgii_log "WARN" "Kept here, upload it again: rclone copy $f $(get_rclone_remote)"
         fi
     done
 }
@@ -1776,16 +1807,20 @@ hedgii_curl_run() {
         load_age_recipients || exit $EXIT_CONFIG_ERROR
         hedgii_log "INFO" "🔐 age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
         # Left by a run that was killed: never valid archives (the lock is held, nobody is writing them)
-        find "$(get_backup_dir)" -maxdepth 1 -type f -name 'hedgii_backup_*.age.partial' -delete 2>/dev/null || true
+        find "$(get_backup_dir)/" -maxdepth 1 -type f -name 'hedgii_backup_*.age.partial' -delete 2>/dev/null || true
         warn_gpg_leftovers
     fi
 
     local staging_dir
+    # A signal between the creation of the directory and the trap that removes it would leave it
+    # behind. Not lost: the parent process repeats it (run_interruptible).
+    [[ -z "$INTERRUPTIBLE" ]] || trap '' INT TERM HUP
     staging_dir=$(cleanup_staging) || exit $EXIT_CONFIG_ERROR
     # Removed by cleanup_on_exit on every exit path. The trap is set again here because
     # hedgii_curl runs this function in a subshell, and subshells don't inherit EXIT traps.
     STAGING_DIR="$staging_dir"
     trap cleanup_on_exit EXIT
+    [[ -z "$INTERRUPTIBLE" ]] || exit_on_signals
 
     if ! preflight_free_space "$staging_dir"; then
         exit $EXIT_NO_SPACE
@@ -1848,11 +1883,27 @@ verify_require_space() {
     require_free_space "verify" "$work_dir" "$need" >&2
 }
 
-# Names embed the timestamp, so the last one in lexical order is the newest (.gpg or .age)
-newest_remote_archive() {
+# The remote archive that verify checks when no name is given. Several servers may share the folder:
+# - gpg mode: the newest .gpg
+# - age mode: the last one recorded by this machine. It must be there: others being fine proves
+#   nothing. Before the first age backup, the newest one.
+# - with a private key (trusted machine): the newest of all
+default_remote_archive() { # <non-empty when a private key is given>
+    local file name=""
+    if [[ -z "$1" ]]; then
+        [[ "$(get_encryption)" == "age" ]] || { newest_remote_archive 'hedgii_backup_*.gpg'; return; }
+        file=$(checksums_file)
+        [[ ! -r "$file" ]] || name=$(tail -n1 "$file" | awk '{ print $2 }')
+        [[ -z "$name" ]] || { echo "$name"; return 0; }
+    fi
+    newest_remote_archive 'hedgii_backup_*.{gpg,age}'
+}
+
+# Names embed the timestamp, so the last one in lexical order is the newest
+newest_remote_archive() { # <pattern>
     local remote name
     remote=$(get_rclone_remote)
-    name=$(hedgii_rclone lsf "$remote" --files-only --include 'hedgii_backup_*.{gpg,age}' 2>>"$LOG_FILE" | sort | tail -n1) || name=""
+    name=$(hedgii_rclone lsf "$remote" --files-only --include "$1" 2>>"$LOG_FILE" | sort | tail -n1) || name=""
     [[ -n "$name" ]] || { hedgii_log "ERROR" "No archive found on $remote" >&2; return 1; }
     echo "$name"
 }
@@ -1876,7 +1927,7 @@ verify_age_checksum() {
         actual=$(file_sha256 "$(get_backup_dir)/$name" 2>>"$LOG_FILE") || actual=""
     fi
     if [[ -z "$actual" ]]; then
-        hedgii_log "ERROR" "Cannot read $name entirely ($source)"
+        hedgii_log "ERROR" "$name is missing or can't be read entirely ($source)"
         return 1
     fi
     if [[ "$actual" != "$expected" ]]; then
@@ -1930,7 +1981,7 @@ verify_fetch_archive() {
         local remote
         remote=$(get_rclone_remote)
         if [[ -z "$name" ]]; then
-            name=$(newest_remote_archive) || return 1
+            name=$(default_remote_archive "$AGE_IDENTITY") || return 1
         fi
         local bytes
         bytes=$(hedgii_rclone lsf --format s "${remote%/}/$name" 2>>"$LOG_FILE" | head -n1) || bytes=""
@@ -2073,7 +2124,7 @@ hedgii_verify() {
     local archive="" rc=0 fetch_rc=0 checksum_only=""
     if [[ -z "$name" ]]; then
         if [[ "$source" == "remote" ]]; then
-            name=$(newest_remote_archive) || fetch_rc=$?
+            name=$(default_remote_archive "$identity") || fetch_rc=$?
         else
             name=$(list_archives "$(get_backup_dir)" | head -n1) || true
             name="${name##*/}"
@@ -2113,65 +2164,85 @@ hedgii_verify() {
     return $rc
 }
 
-# Pids of all the descendants of a process
+# All the descendants of a process, as "pid:start time" (a pid alone could be reused meanwhile)
 descendants() {
-    local stat line fields
+    local stat line fields start
     local -A children=()
     for stat in /proc/[0-9]*/stat; do
         { read -r line < "$stat"; } 2>/dev/null || continue
-        read -ra fields <<<"${line##*) }"    # after "pid (name) ": state, ppid...
+        read -ra fields <<<"${line##*) }"    # after "pid (name) ": state, ppid... start time
         stat="${stat#/proc/}"
-        children[${fields[1]}]+=" ${stat%/stat}"
+        children[${fields[1]}]+=" ${stat%/stat}:${fields[19]}"
     done
     local -a queue=("$1")
-    local pid
     while [[ ${#queue[@]} -gt 0 ]]; do
-        # Unquoted on purpose: a list of pids
-        read -ra fields <<<"${children[${queue[0]}]:-}"
+        read -ra fields <<<"${children[${queue[0]%%:*}]:-}"
         queue=("${queue[@]:1}" ${fields[@]+"${fields[@]}"})
-        for pid in ${fields[@]+"${fields[@]}"}; do echo "$pid"; done
+        for start in ${fields[@]+"${fields[@]}"}; do echo "$start"; done
     done
+}
+
+# Still the same process, and not a zombie
+is_running() { # <pid:start time>
+    local line fields
+    { read -r line < "/proc/${1%%:*}/stat"; } 2>/dev/null || return 1
+    read -ra fields <<<"${line##*) }"
+    [[ "${fields[19]}" == "${1##*:}" && "${fields[0]}" != "Z" ]]
+}
+
+exit_on_signals() {
+    trap 'trap "" INT TERM HUP; exit 130' INT
+    trap 'trap "" INT TERM HUP; exit 143' TERM
+    trap 'trap "" INT TERM HUP; exit 129' HUP
 }
 
 # Run the backup in a child process that a signal really stops (age mode). Killing only the main
 # process would otherwise let the child encrypt, upload and prune on its own, with its key in
 # memory. Bash runs traps between commands: tar, age... are stopped too, for the child to see it.
+# What ignores SIGTERM is killed after 10 seconds: it would keep the lock.
 # As a background process, the child reads stdin from /dev/null, like under cron.
 STOP_CODE=""
 run_interruptible() {
-    local child rc=1 pid
-    local -a pids
+    local child rc=1 process deadline="" left
+    local -A seen=()
     STOP_CODE=""
     trap 'STOP_CODE=130' INT
     trap 'STOP_CODE=143' TERM
     trap 'STOP_CODE=129' HUP
     (
         INTERRUPTIBLE=1
-        trap 'trap "" INT TERM HUP; exit 130' INT
-        trap 'trap "" INT TERM HUP; exit 143' TERM
-        trap 'trap "" INT TERM HUP; exit 129' HUP
+        exit_on_signals
         set -e
         hedgii_curl_run
     ) &
     child=$!
-    while :; do
-        if [[ -n "$STOP_CODE" ]]; then
-            read -r -d '' -a pids < <(descendants "$child") || true
-            for pid in "$child" ${pids[@]+"${pids[@]}"}; do
-                kill -TERM "$pid" 2>/dev/null || true
-            done
-            sleep 0.5 || true
-        else
-            wait "$child"    # also returns when a signal arrives
-            rc=$?
-        fi
+    while [[ -z "$STOP_CODE" ]]; do
+        wait "$child"    # also returns when a signal arrives
+        rc=$?
         kill -0 "$child" 2>/dev/null || break
     done
-    trap - INT TERM HUP
     if [[ -n "$STOP_CODE" ]]; then
-        hedgii_log "ERROR" "Backup interrupted by a signal (exit code $STOP_CODE)"
+        deadline=$((SECONDS + 10))
+        while :; do
+            left=""
+            while IFS= read -r process; do seen[$process]=1; done < <(descendants "$child")
+            if kill -TERM "$child" 2>/dev/null; then left=1; fi
+            for process in "${!seen[@]}"; do
+                is_running "$process" || continue
+                left=1
+                if [[ $SECONDS -lt $deadline ]]; then
+                    kill -TERM "${process%%:*}" 2>/dev/null || true
+                else
+                    kill -KILL "${process%%:*}" 2>/dev/null || true
+                fi
+            done
+            [[ -n "$left" ]] || break
+            sleep 0.5 || true
+        done
         rc=$STOP_CODE
+        hedgii_log "ERROR" "Backup interrupted by a signal (exit code $STOP_CODE)"
     fi
+    trap - INT TERM HUP
     return $rc
 }
 
@@ -2502,14 +2573,21 @@ cmd_test_commands() {
     hedgii_log "INFO" "Check results in: $staging_dir"
 }
 
-# Everything a backup needs from the encryption settings. The gpg mode has nothing to add here.
+# Everything a backup needs from the encryption settings
 validate_encryption() {
     local encryption
     encryption=$(get_encryption) || return 1
-    [[ "$encryption" == "age" ]] || return 0
+    if [[ "$encryption" == "gpg" ]]; then
+        hedgii_log "INFO" "🔐 Encryption: gpg (the passphrase file of this machine encrypts and decrypts)"
+        # A mistyped or misplaced key means gpg, which is probably not what was wanted
+        if jq -e '(.settings // {} | has("encryption") | not) and (has("encryption") or (.settings // {} | has("age_recipients_file")))' "$CONFIG_FILE" >/dev/null; then
+            hedgii_log "WARN" "age seems to be wanted, but settings.encryption is not set: archives are encrypted with gpg"
+        fi
+        return 0
+    fi
     require_age age age-keygen || return 1
     load_age_recipients || return 1
-    hedgii_log "INFO" "🔐 age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
+    hedgii_log "INFO" "🔐 Encryption: age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
     if [[ ${#AGE_RECIPIENTS[@]} -eq 1 ]]; then
         hedgii_log "WARN" "Only one public key: if its private key is lost, every backup is lost. Add the public key of a spare pair"
     fi
