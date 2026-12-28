@@ -12,6 +12,7 @@ AGE_PARTIAL=""      # age archive being written, not validated yet
 unset AGE_IDENTITY  # if the caller exports it, bash would also export the key assigned below
 AGE_IDENTITY=""     # age private key in use (control key, or the one given to verify): memory only
 INTERRUPTIBLE=""    # set in the backup process of the age mode (see run_interruptible)
+STAGING_RECORD=""   # age mode: file that holds the path of the staging directory while it exists
 cleanup_on_exit() {
     if [[ -n "$INTERRUPTIBLE" ]]; then
         trap '' INT TERM HUP    # a second signal must not stop the cleanup (rm inherits this)
@@ -22,6 +23,9 @@ cleanup_on_exit() {
     fi
     if [[ -n "${STAGING_DIR:-}" ]]; then
         rm -rf "$STAGING_DIR" "$STAGING_DIR.lists"
+        if [[ -n "$STAGING_RECORD" && ! -e "$STAGING_DIR" ]]; then
+            rm -f "$STAGING_RECORD"
+        fi
     fi
 }
 trap cleanup_on_exit EXIT
@@ -34,6 +38,7 @@ EXIT_UPLOAD_FAILED=4
 EXIT_ALREADY_RUNNING=5
 EXIT_VERIFY_FAILED=6
 EXIT_NO_SPACE=7
+EXIT_INCOMPLETE=8
 
 # Single source of truth: the version file, next to the script in a checkout,
 # or in /usr/local/share/hedgii once installed by install.sh
@@ -892,6 +897,22 @@ cleanup_staging() {
     echo "$staging_dir"
 }
 
+# age mode: a run that was killed (kill -9, power cut) leaves clear data in its staging directory. Its
+# path was recorded: remove exactly this one, never a guess from a pattern. Call with the lock held.
+remove_dead_staging() {
+    local staging_base left
+    [[ -s "$STAGING_RECORD" ]] || return 0
+    staging_base=$(jq -r '.settings.staging_dir // "/tmp/hedgii_staging"' "$CONFIG_FILE")
+    left=$(head -n1 "$STAGING_RECORD")
+    if [[ "$left" == "${staging_base%/}".?????? && -d "$left" && ! -L "$left" && -O "$left" ]]; then
+        hedgii_log "WARN" "Removing the staging directory left by a run that was killed: $left"
+        rm -rf "$left" "$left.lists"
+    elif [[ -e "$left" ]]; then
+        hedgii_log "WARN" "Staging directory left by a run that was killed, to be removed by hand: $left"
+    fi
+    rm -f "$STAGING_RECORD"
+}
+
 # List effective exclusions (global + per-source when an index is given)
 get_effective_exclusions() {
     local source_index="${1:-}"
@@ -915,15 +936,14 @@ build_rsync_excludes() {
 # With $3, also writes the itemized list ("%i|%n" lines) there. -8 keeps non-ASCII bytes as
 # they are; control characters (newline...) are still written as \#ooo, decoded by the caller.
 source_dry_run() {
-    local source="$1" index="$2" list_file="${3:-/dev/null}" empty out
+    local source="$1" index="$2" list_file="${3:-/dev/null}" empty out rc=0
     build_rsync_excludes "$index"
     empty=$(mktemp -d)
-    if ! out=$(LC_ALL=C rsync -a -8 --dry-run --stats --out-format='%i|%n' \
-        ${RSYNC_EXCLUDES[@]+"${RSYNC_EXCLUDES[@]}"} "$source/" "$empty/" 2>>"$LOG_FILE"); then
-        rmdir "$empty"
-        return 1
-    fi
+    out=$(LC_ALL=C rsync -a -8 --dry-run --stats --out-format='%i|%n' \
+        ${RSYNC_EXCLUDES[@]+"${RSYNC_EXCLUDES[@]}"} "$source/" "$empty/" 2>>"$LOG_FILE") || rc=$?
     rmdir "$empty"
+    # 24: a file vanished while rsync was listing (live data), the list holds all the others
+    [[ $rc -eq 0 || $rc -eq 24 ]] || return 1
     # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
     # In a UTF-8 locale, grep would take these lines for binary data and drop them without failing.
     LC_ALL=C grep -aE '^.{11}\|' <<<"$out" > "$list_file" || true
@@ -1024,10 +1044,17 @@ stage_direct_source() {
         return 1
     fi
     ln -s "$(realpath "$source")" "$staging_dir/$dest_relative"
+    # When the destination already exists (a command wrote there, another source inside), the link
+    # lands elsewhere and none of the files of this source would be found
+    if [[ ! "$staging_dir/$dest_relative" -ef "$source" ]]; then
+        hedgii_log "ERROR" "  Destination '$dest_relative' is already used by a command or another source: not possible in direct mode, give $source its own destination"
+        return 1
+    fi
 
     # NUL-separated list of "./<dest>/<name>": decodes rsync's \#ooo escapes, skips sockets,
     # FIFOs and devices (tar can't archive them usefully), and counts regular files for the report.
-    # zip -@ reads one name per line: with zip, names containing a newline can't be archived.
+    # zip -@ reads one name per line: with zip, names containing a newline or a carriage return can't
+    # be archived.
     local drop_newlines=0 counts files dropped
     [[ "$(jq -r '.settings.compression_format // "tar.gz"' "$CONFIG_FILE")" == "zip" ]] && drop_newlines=1
     counts=$(perl -e '
@@ -1041,7 +1068,7 @@ stage_direct_source() {
             my $type = substr($item, 1, 1);
             next if $type eq "S" || $type eq "D";
             $name =~ s/\\#([0-7]{3})/chr(oct($1))/ge;
-            if ($drop_nl && $name =~ /\n/) { $dropped++; next; }
+            if ($drop_nl && $name =~ /[\r\n]/) { $dropped++; next; }
             $files++ if $type eq "f";
             print $fh "./$dest/$name\0";
         }
@@ -1049,7 +1076,7 @@ stage_direct_source() {
     ' "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items") || return 1
     read -r files dropped <<<"$counts"
     if [[ "$dropped" -gt 0 ]]; then
-        hedgii_log "ERROR" "  $dropped file name(s) with a newline skipped in $source: ZIP can't store them in direct mode, use tar.gz or copy mode"
+        hedgii_log "ERROR" "  $dropped file name(s) with a newline or a carriage return skipped in $source: ZIP can't store them in direct mode, use tar.gz or copy mode"
     fi
     DIRECT_FILES=$((DIRECT_FILES + files))
     DIRECT_BYTES=$((DIRECT_BYTES + ${bytes:-0}))
@@ -1224,6 +1251,8 @@ execute_custom_commands() {
         else
             hedgii_log "ERROR" "  ✗ Command failed"
             failed_count=$((failed_count + 1))
+            # Database dumps by default (see require_output). Other commands may fail without consequence.
+            [[ "$require_output" != "true" ]] || INCOMPLETE+=("failed command: $description")
 
             if [[ "$continue_on_error" == "false" ]]; then
                 hedgii_log "ERROR" "Stopping execution due to failed command"
@@ -1238,8 +1267,19 @@ execute_custom_commands() {
     return 0
 }
 
-# Sources that could not be collected entirely: the run goes on without them, but retention waits
-FAILED_SOURCES=()
+# What this backup lacks. It is made and sent anyway, but it must not push out the older archives,
+# maybe the only complete ones: retention is suspended, by hand too, until a complete backup.
+INCOMPLETE=()
+suspension_file() {
+    echo "$(get_backup_dir)/hedgii_retention_suspended"
+}
+
+# Usually a disk that is not mounted: its mount point is still there, empty. Directories don't count
+# (lost+found). backup_sources[].allow_empty says that it's normal.
+source_unexpectedly_empty() { # <source index> <path>
+    [[ -d "$2" && -z "$(find "$2/" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]] || return 1
+    [[ "$(jq -r ".backup_sources[$1].allow_empty // false" "$CONFIG_FILE")" != "true" ]]
+}
 
 # Enhanced process_sources function to include custom commands
 process_sources_with_commands() {
@@ -1262,10 +1302,13 @@ process_sources_with_commands() {
         local destination=$(jq -r ".backup_sources[$i].destination" "$CONFIG_FILE")
         local description=$(jq -r ".backup_sources[$i].description" "$CONFIG_FILE")
 
-        if copy_resource "$source" "$destination" "$description" "$staging_dir" "$i"; then
-            success_count=$((success_count + 1))
+        if ! copy_resource "$source" "$destination" "$description" "$staging_dir" "$i"; then
+            INCOMPLETE+=("source missing or not copied entirely: $source")
+        elif source_unexpectedly_empty "$i" "$source"; then
+            hedgii_log "WARN" "Source is empty: $source (disk not mounted? If it's normal: \"allow_empty\": true)"
+            INCOMPLETE+=("empty source: $source")
         else
-            FAILED_SOURCES+=("$source")
+            success_count=$((success_count + 1))
         fi
     done
 
@@ -1300,7 +1343,7 @@ Total directories: $(find "$staging_dir" -type d | wc -l)
 Total size: $(human_size $(( $(du -sb "$staging_dir" | cut -f1) + DIRECT_BYTES )))
 
 📁 BACKUP CONTENTS:
-$(find "$staging_dir" -type f -exec ls -lh {} \; | head -20)
+$(find "$staging_dir" -type f -print0 | head -z -n 20 | xargs -0 -r -n1 ls -lh)
 
 🔧 CUSTOM COMMANDS EXECUTED:
 $(jq -r '.custom_commands[]? | "- " + .description + " → " + .output_file' "$CONFIG_FILE" 2>/dev/null || echo "No custom commands")
@@ -1395,11 +1438,8 @@ encrypt_staging() {
     esac
 
     ENCRYPTED_FILE=""
-    local encrypted_file="$backup_dir/hedgii_backup_${DATE}.${archive_extension}.${encryption}"
-    if [[ "$encryption" == "age" ]]; then
-        # With the machine: two servers can start within the same second and share a remote folder
-        encrypted_file="$backup_dir/hedgii_backup_${DATE}_$(archive_host).${archive_extension}.age"
-    fi
+    # With the machine: two servers can start within the same second and share a remote folder
+    local encrypted_file="$backup_dir/hedgii_backup_${DATE}_$(archive_host).${archive_extension}.${encryption}"
     local output_file="$encrypted_file"
     if [[ "$encryption" == "age" ]]; then
         # Never replace an existing archive (two runs within the same second)
@@ -1468,6 +1508,11 @@ encrypt_staging() {
     local archive_rc="${status[0]:-1}" encrypt_rc="${status[1]:-1}" skipped
     skipped=$(grep -cE 'Cannot (stat|open|read)|File removed before we read it|name not matched|could not open for reading' \
         "$archiver_err" || true)
+    # A file that vanished since the listing is normal (live data). One that is there but can't be read
+    # is missing from the backup.
+    local unreadable
+    unreadable=$(LC_ALL=C grep -aE 'Cannot (stat|open|read)|Read error|could not open for reading' "$archiver_err" \
+        | LC_ALL=C grep -avc 'No such file or directory' || true)
     grep -v '^ *adding: ' "$archiver_err" >> "$LOG_FILE" || true
     rm -f "$archiver_err"
     # zip exits 18 when some listed files could not be read: the archive holds all the others
@@ -1476,6 +1521,20 @@ encrypt_staging() {
     fi
     if [[ "$skipped" -gt 0 && "$archive_rc" -eq 0 ]]; then
         hedgii_log "WARN" "$skipped file(s) vanished or unreadable while archiving, left out of the archive (see log)" >&2
+    fi
+    # Direct mode: a disk that went away during the run looks like many vanished files
+    if [[ "$skipped" -gt 0 && -n "$file_list" ]]; then
+        local i source
+        for ((i = 0; i < $(jq '.backup_sources | length' "$CONFIG_FILE"); i++)); do
+            source=$(jq -r ".backup_sources[$i].source" "$CONFIG_FILE")
+            [[ -f "$staging_dir.lists/$i.list" ]] || continue
+            if [[ ! -e "$source" ]] || source_unexpectedly_empty "$i" "$source"; then
+                INCOMPLETE+=("source lost during the backup: $source")
+            fi
+        done
+    fi
+    if [[ "$unreadable" -gt 0 ]]; then
+        INCOMPLETE+=("$unreadable unreadable file(s), named in the log")
     fi
     # tar exits 1 when a file changed while it was read (live data in direct mode): the archive
     # is complete and valid, the file is just not a consistent snapshot
@@ -1647,12 +1706,20 @@ prune_remote() {
 }
 
 hedgii_prune() {
-    local mode=""
+    local mode="" force=""
     case "${1:-}" in
         "") ;;
         "--dry-run") mode="dry-run" ;;
-        *) hedgii_log "ERROR" "Usage: hedgii prune [--dry-run]"; exit 1 ;;
+        "--force") force=1 ;;
+        *) hedgii_log "ERROR" "Usage: hedgii prune [--dry-run|--force]"; exit 1 ;;
     esac
+    if [[ -e "$(suspension_file)" ]]; then
+        hedgii_log "WARN" "The last backup is incomplete ($(head -n1 "$(suspension_file)" 2>/dev/null))"
+        if [[ -z "$mode" && -z "$force" ]]; then
+            hedgii_log "ERROR" "Nothing deleted: older archives may be the only complete ones. Make a complete backup first, or run hedgii prune --force (--dry-run to see what it would delete)"
+            exit $EXIT_INCOMPLETE
+        fi
+    fi
     prune_local "$mode"
     prune_remote "$mode"
 }
@@ -1673,6 +1740,9 @@ hedgii_peek() {
     hedgii_log "INFO" "📦 $count archive(s) in $backup_dir ($sent uploaded, $((count - sent)) not uploaded), using $(du -sh "$backup_dir" | cut -f1)"
     ls -la "$backup_dir" 2>/dev/null || true
     warn_unsent_archives "$backup_dir"
+    if [[ -e "$(suspension_file)" ]]; then
+        hedgii_log "WARN" "Retention suspended since the last backup was incomplete ($(head -n1 "$(suspension_file)" 2>/dev/null))"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1815,6 +1885,12 @@ hedgii_test_notify() {
     return 0
 }
 
+incomplete_reasons() {
+    local all
+    all=$(printf '%s; ' "${INCOMPLETE[@]}")
+    echo "${all%; }"
+}
+
 # Main backup function with multi-sync support
 hedgii_curl_run() {
     hedgii_log "KAWAII" "🦔 Hedgii is ready to protect your data with enhanced sync powers! ✨"
@@ -1828,6 +1904,9 @@ hedgii_curl_run() {
         hedgii_log "INFO" "🔐 age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
         # Left by a run that was killed: never valid archives (the lock is held, nobody is writing them)
         find "$(get_backup_dir)/" -maxdepth 1 -type f -name 'hedgii_backup_*.age.partial' -delete 2>/dev/null || true
+        mkdir -p "$(get_backup_dir)"
+        STAGING_RECORD="$(get_backup_dir)/hedgii_staging.path"
+        remove_dead_staging
         warn_gpg_leftovers
     fi
 
@@ -1840,7 +1919,10 @@ hedgii_curl_run() {
     # hedgii_curl runs this function in a subshell, and subshells don't inherit EXIT traps.
     STAGING_DIR="$staging_dir"
     trap cleanup_on_exit EXIT
-    [[ -z "$INTERRUPTIBLE" ]] || exit_on_signals
+    if [[ -n "$INTERRUPTIBLE" ]]; then
+        echo "$staging_dir" > "$STAGING_RECORD" || hedgii_log "WARN" "Cannot write $STAGING_RECORD"
+        exit_on_signals
+    fi
 
     if ! preflight_free_space "$staging_dir"; then
         exit $EXIT_NO_SPACE
@@ -1864,6 +1946,11 @@ hedgii_curl_run() {
         exit $EXIT_COMPRESS_FAILED
     fi
     local encrypted_file="$ENCRYPTED_FILE"
+    if [[ ${#INCOMPLETE[@]} -gt 0 ]]; then
+        # Before the upload: "hedgii prune" must know even if this run stops here
+        printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S'): $(incomplete_reasons)" > "$(suspension_file)" \
+            || hedgii_log "WARN" "Cannot write $(suspension_file): don't run hedgii prune before a complete backup"
+    fi
 
     local size destination duration
     size=$(du -h "$encrypted_file" | cut -f1)
@@ -1871,16 +1958,16 @@ hedgii_curl_run() {
 
     if smart_upload_to_cloud "$encrypted_file"; then
         mark_uploaded "$encrypted_file"
-        if [[ ${#FAILED_SOURCES[@]} -gt 0 ]]; then
-            # The older archives may be the only ones that hold the missing data (disk not mounted...)
-            hedgii_log "ERROR" "Backup sent but INCOMPLETE, ${#FAILED_SOURCES[@]} source(s) missing or not copied entirely: ${FAILED_SOURCES[*]}"
-            hedgii_log "WARN" "Retention suspended: no older backup is deleted until every source is back (or removed from the configuration)"
+        if [[ ${#INCOMPLETE[@]} -gt 0 ]]; then
             reconcile_uploaded_markers "$(get_backup_dir)" || true
             warn_unsent_archives "$(get_backup_dir)"
+            hedgii_log "WARN" "Retention suspended: no older backup is deleted until a complete one is made. Before removing a source from the configuration, copy elsewhere an archive that still holds its data: retention will then delete them like the others"
+            hedgii_log "ERROR" "Backup sent but INCOMPLETE: $(incomplete_reasons)"
             duration=$((SECONDS - start_time))
             hedgii_log "INFO" "SUMMARY status=incomplete duration=${duration}s size=$size destination=$destination file=$(basename "$encrypted_file")"
-            return 0
+            exit $EXIT_INCOMPLETE
         fi
+        rm -f "$(suspension_file)"
         prune_local || true
         prune_remote || true
         duration=$((SECONDS - start_time))
@@ -2220,6 +2307,13 @@ is_running() { # <pid:start time>
     [[ "${fields[19]}" == "${1##*:}" && "${fields[0]}" != "Z" ]]
 }
 
+parent_pid() { # <pid>
+    local line fields
+    { read -r line < "/proc/$1/stat"; } 2>/dev/null || return 0
+    read -ra fields <<<"${line##*) }"
+    echo "${fields[1]}"
+}
+
 exit_on_signals() {
     trap 'trap "" INT TERM HUP; exit 130' INT
     trap 'trap "" INT TERM HUP; exit 143' TERM
@@ -2229,12 +2323,12 @@ exit_on_signals() {
 # Run the backup in a child process that a signal really stops (age mode). Killing only the main
 # process would otherwise let the child encrypt, upload and prune on its own, with its key in
 # memory. Bash runs traps between commands: tar, age... are stopped too, for the child to see it.
-# What ignores SIGTERM is killed after 10 seconds: it would keep the lock.
+# What ignores SIGTERM is killed after 10 seconds, except the cleanup: it would keep the lock.
 # As a background process, the child reads stdin from /dev/null, like under cron.
 STOP_CODE=""
 run_interruptible() {
-    local child rc=1 process deadline="" left
-    local -A seen=()
+    local child rc=1 process inner deadline="" left
+    local -A seen=() cleaning=()
     STOP_CODE=""
     trap 'STOP_CODE=130' INT
     trap 'STOP_CODE=143' TERM
@@ -2257,9 +2351,19 @@ run_interruptible() {
             left=""
             while IFS= read -r process; do seen[$process]=1; done < <(descendants "$child")
             if kill -TERM "$child" 2>/dev/null; then left=1; fi
+            # The backup process itself deleting its staging: never cut short, whatever the time it
+            # takes, or clear data would stay on disk
+            cleaning=()
+            for process in "${!seen[@]}"; do
+                if [[ "$(cat "/proc/${process%%:*}/comm" 2>/dev/null)" == "rm" && "$(parent_pid "${process%%:*}")" == "$child" ]]; then
+                    cleaning[$process]=1
+                    while IFS= read -r inner; do cleaning[$inner]=1; done < <(descendants "${process%%:*}")
+                fi
+            done
             for process in "${!seen[@]}"; do
                 is_running "$process" || continue
                 left=1
+                [[ -z "${cleaning[$process]:-}" ]] || continue
                 if [[ $SECONDS -lt $deadline ]]; then
                     kill -TERM "${process%%:*}" 2>/dev/null || true
                 else
@@ -2296,10 +2400,13 @@ hedgii_curl() {
 
     local backup_dir archive dest
     backup_dir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$CONFIG_FILE" 2>/dev/null || echo "")
-    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}"{.*.gpg,_*.age} 2>/dev/null | head -n1 || true)
+    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}"_*.{gpg,age} 2>/dev/null | head -n1 || true)
     dest=$(jq -r '.settings.rclone_remote // .settings.onedrive_backup_dir // empty' "$CONFIG_FILE" 2>/dev/null || true)
 
-    if [[ $rc -ne 0 ]]; then
+    if [[ $rc -eq $EXIT_INCOMPLETE ]]; then
+        notif_ping fail
+        notif_backup_result warning "$rc" "$start_epoch" "$archive" "$dest"
+    elif [[ $rc -ne 0 ]]; then
         notif_ping fail
         notif_backup_result failure "$rc" "$start_epoch" "$archive" "$dest"
     else
@@ -2642,6 +2749,15 @@ cmd_validate_config() {
                 echo "   • $(jq -r ".backup_sources[$idx].source" "$CONFIG_FILE"): $src_excl"
             fi
         done
+        for ((idx=0; idx<source_count; idx++)); do
+            local src_path
+            src_path=$(jq -r ".backup_sources[$idx].source" "$CONFIG_FILE")
+            if [[ ! -e "$src_path" ]]; then
+                hedgii_log "WARN" "Source not found: $src_path (backups will be incomplete and retention suspended: fix it or remove it)"
+            elif source_unexpectedly_empty "$idx" "$src_path"; then
+                hedgii_log "WARN" "Source is empty: $src_path (disk not mounted? If it's normal, add \"allow_empty\": true to this source)"
+            fi
+        done
         validate_encryption || return 1
     else
         hedgii_log "ERROR" "✗ Configuration JSON is invalid"
@@ -2738,7 +2854,7 @@ case "${1:-curl}" in
         echo "🦔 Hedgii $HEDGII_VERSION - Commands:"
         echo "  curl              - Backup your data with enhanced sync (default)"
         echo "  peek              - Check backup status"
-        echo "  prune [--dry-run] - Apply retention policy to local/remote backups"
+        echo "  prune [--dry-run|--force] - Apply retention policy to local/remote backups"
         echo "  verify [--remote|--local] [--archive NAME] [--identity PRIVATE_KEY_FILE]"
         echo "                    - Download, decrypt and test the latest backup"
         echo "                      (age: without the private key, compare checksums only)"

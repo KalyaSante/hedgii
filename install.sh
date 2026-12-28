@@ -433,6 +433,17 @@ EOF
         fi
     fi
 
+    # One remote folder per server: remote retention applies to the whole folder
+    if [[ "$NEW_CONFIG" == true ]]; then
+        local host temp_config
+        host=$(hostname 2>/dev/null || uname -n)
+        host=$(printf '%s' "$host" | LC_ALL=C tr -c 'A-Za-z0-9-' '-' | cut -c1-63)
+        temp_config=$(mktemp)
+        jq --arg d "hedgii-backups/${host:-unknown}" '.settings.rclone_remote = "onedrive:" + $d + "/" | .settings.onedrive_backup_dir = $d' "$config_file" > "$temp_config"
+        cat "$temp_config" > "$config_file"
+        rm -f "$temp_config"
+    fi
+
     # May hold webhook URLs, chat ids or DB credentials in custom commands
     chmod 600 "$config_file"
 }

@@ -53,6 +53,7 @@ secret=$(grep -v '^#' "$TMP/main.key")
 install < <(printf '%s\n' n 2 "" "$secret" "$(cat "$TMP/classic.pub")" "not a key" "$(cat "$TMP/main.pub")" "$(cat "$TMP/spare.pub")" "" 3 15 y)
 check "age install exits 0 (got $rc)" test "$rc" -eq 0
 check "age install: mode set" test "$(jq -r .settings.encryption "$CFG")" = age
+check "age install: remote folder of its own" test "$(jq -r .settings.rclone_remote "$CFG")" = "onedrive:hedgii-backups/$(hostname | tr -c 'A-Za-z0-9\n-' '-')/"
 check "age install: both public keys saved, nothing else" diff <(cat "$TMP/main.pub" "$TMP/spare.pub") /etc/hedgii/recipients.txt
 check "age install: private key refused with an explanation" grep -q 'PRIVATE key' "$TMP/out"
 refute "age install: private key saved nowhere" grep -rqF "$secret" /etc/hedgii /var/log/hedgii /var/backups

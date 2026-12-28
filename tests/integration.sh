@@ -12,6 +12,11 @@ for dep in age age-keygen diff gpg jq rclone rsync tar unzip zip flock; do
     command -v "$dep" >/dev/null 2>&1 || { echo "Missing dependency: $dep" >&2; exit 1; }
 done
 
+for tool in age age-keygen; do
+    [[ "$(printf '%s\n' 1.3.1 "$("$tool" --version | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)" | sort -V | head -n1)" == 1.3.1 ]] \
+        || { echo "$(command -v "$tool") is too old: sudo bash scripts/install-age.sh" >&2; exit 1; }
+done
+
 fail=0
 ok()   { echo "ok   - $*"; }
 ko()   { echo "FAIL - $*"; fail=1; }
@@ -145,7 +150,7 @@ for fmt in tar.gz zip; do
     check "direct $fmt: sockets skipped without tar/zip warnings" bash -c '! grep -qi "socket" "$1"' _ "$HEDGII_LOG_FILE"
 done
 check "direct tar.gz: name with a newline restored" test -f "$TMP/restore-intl-tar.gz/second/intl/$nl_name"
-check "direct zip: name with a newline reported as skipped" grep -q "with a newline skipped" "$TMP/run.out"
+check "direct zip: name with a newline reported as skipped" grep -q "with a newline or a carriage return skipped" "$TMP/run.out"
 # A name in another encoding must not make verify fail on a good archive
 mkdir -p "$TMP/latin1"; echo "latin1" > "$TMP/latin1/"$'caf\xe9.txt'
 for fmt in tar.gz zip; do
@@ -224,7 +229,7 @@ if [[ $EUID -ne 0 ]]; then
     write_config tar.gz "test:$REMOTE/" '.settings.staging_mode = "direct"'
     : > "$HEDGII_LOG_FILE"
     rc=0; hedgii curl || rc=$?
-    check "direct, unreadable file: curl exits 0 (got $rc)" test "$rc" -eq 0
+    check "direct, unreadable file: sent but incomplete, exits 8 (got $rc)" test "$rc" -eq 8
     check "direct, unreadable file: WARN with the count" grep -q '\[WARN\] 1 file(s) vanished or unreadable while archiving' "$HEDGII_LOG_FILE"
     check "direct, unreadable file: tar's message is in the log" grep -q 'locked.txt: .*Cannot open: Permission denied' "$HEDGII_LOG_FILE"
     rm -f "$SRC1/nested/locked.txt"
@@ -323,8 +328,10 @@ check "success ping sent" grep -q "/ping " "$TMP/http.log"
 check "run with a leftover unsent archive is reported as a warning" grep -q "POST /discord .*backup warning.*Archive never uploaded" "$TMP/http.log"
 write_config tar.gz "test:$REMOTE/" "$notif | .backup_sources[1].source = \"$TMP/unmounted\""
 : > "$TMP/http.log"; : > "$HEDGII_LOG_FILE"
-hedgii curl || ko "backup run with a missing source"
-check "run with a missing source is reported as a warning that names it" grep -q "POST /discord .*backup warning.*$TMP/unmounted" "$TMP/http.log"
+rc=0; hedgii curl || rc=$?
+check "run with a missing source exits 8 (got $rc)" test "$rc" -eq 8
+check "run with a missing source: failure ping" grep -q "/ping/fail" "$TMP/http.log"
+check "run with a missing source is reported as a warning that names it" grep -q "POST /discord .*backup warning.*Exit code: 8.*$TMP/unmounted" "$TMP/http.log"
 write_config tar.gz "missing:$REMOTE/" "$notif"
 : > "$TMP/http.log"
 hedgii curl || true

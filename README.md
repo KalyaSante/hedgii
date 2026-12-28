@@ -180,12 +180,13 @@ sudo ./hedgii.sh curl
 | --- | --- |
 | 0 | Backup created and uploaded |
 | 1 | Configuration error or missing dependency |
-| 2 | Collection failure (source or blocking custom_command) |
+| 2 | Collection failure (blocking custom_command: `continue_on_error: false`) |
 | 3 | Compression or encryption failure, or (age mode) the new archive did not pass its control: nothing is kept, sent or pruned |
 | 4 | Upload failure (archive kept locally) |
 | 5 | Another run already in progress (`flock` on `/var/lock/hedgii.lock`, override with `HEDGII_LOCK_FILE`) |
 | 6 | `hedgii verify`: the archive could not be downloaded, decrypted or checked, or its checksum differs |
 | 7 | Not enough free space (see `min_free_space_ratio`): nothing was copied, or `verify` downloaded nothing |
+| 8 | Backup created and uploaded but **incomplete**: a source is missing, empty or not entirely readable, or a required command (database dump) failed. Retention is suspended. Also `hedgii prune` while it is suspended |
 
 ---
 
@@ -231,6 +232,7 @@ Define which files and directories to include in your backup:
 - `source` *(string, required)*: Absolute path to file or directory to backup
 - `destination` *(string, required)*: Relative path in backup archive (no leading slash)
 - `description` *(string, required)*: Human-readable description for logs (kawaii emojis encouraged! ✨)
+- `allow_empty` *(boolean, optional)*: Set it to `true` for a directory that may normally hold no file. By default an empty source is taken for an unmounted disk, and suspends [retention](#-retention---backup-retention)
 
 **Notes:**
 - Directories are copied recursively with `rsync`
@@ -340,17 +342,24 @@ Control Hedgii's behavior and sync options:
 ```
 
 - **One remote folder per server** (`onedrive:hedgii-backups/my-server/`): `remote_keep_days` applies to every archive of the folder, whoever made
-  it, and `.gpg` names don't contain the host.
-- When a source is missing or could not be copied entirely (disk not mounted...), the backup is still made and sent, but nothing is deleted, locally or
-  remotely, and the run is reported as a warning: the older archives may be the only complete ones. Remove obsolete sources from the
-  configuration, or retention stays suspended. A failed `custom_commands` entry with `continue_on_error: true` doesn't count.
+  it. The installer sets it up for new installations.
+- **An incomplete backup deletes nothing.** It is still made and sent, but local and remote retention are suspended, `hedgii prune` included, and the run
+  ends with exit code 8, a failure ping and a warning message, because the older archives may be the only complete ones. A backup is incomplete when:
+  - a source is missing, could not be copied entirely, or holds unreadable files;
+  - a source directory holds no file at all, as the mount point of an unmounted disk does. If it's normal: `"allow_empty": true` on this source;
+  - a command whose output is required failed: `.sql`, `.dump` and `.archive` files by default, see `require_output`. Other commands with
+    `continue_on_error: true` don't count.
+
+  Retention applies again after a complete backup (or once with `hedgii prune --force`). Remove obsolete sources and dumps from the configuration, or it
+  stays suspended; if their data only exists in old archives, copy one elsewhere first. `hedgii validate-config` lists missing and empty sources.
+  A mount point with a few files left in it is not detected.
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
 - `remote_keep_days` (`0` = disabled): with rclone, runs `rclone delete <remote> --min-age <N>d --include '/hedgii_backup_*'` (this folder only, not its subfolders). Not supported with the OneDrive client (a warning is logged).
 - The copy placed in the OneDrive sync folder is always removed after each run.
 - `.gpg` and `.age` archives are counted together, newest first.
-- `hedgii prune [--dry-run]` applies the policy on demand; `hedgii peek` shows archive count and disk usage.
+- `hedgii prune [--dry-run|--force]` applies the policy on demand; `hedgii peek` shows archive count and disk usage.
 
 #### **🗂️ Backup & Storage Settings**
 
@@ -393,7 +402,7 @@ Control Hedgii's behavior and sync options:
   - Default: `"tar.gz"`
   - **`"zip"`**: Windows-friendly, better integration, native support
   - **`"tar.gz"`**: Unix-standard, better compression, preserves permissions
-  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg`, or `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.age`
+  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.{gpg|age}` (older archives have no `_HOST`)
 
 #### **☁️ Sync Method Configuration**
 
@@ -682,7 +691,7 @@ sudo hedgii curl
 sudo hedgii peek
 
 # 🧹 Apply retention policy (list only with --dry-run)
-sudo hedgii prune [--dry-run]
+sudo hedgii prune [--dry-run|--force]
 
 # 🔍 Prove the latest backup is restorable (download, decrypt, test, compare with the report)
 sudo hedgii verify [--remote|--local] [--archive NAME]
@@ -979,19 +988,19 @@ A notification failure is logged as WARN and never fails the backup.
 Validate with `hedgii test-notify`.
 
 A successful run is reported as `warning` when it logged an `[ERROR]` (a non-blocking command
-failed or a source is missing, for instance) or when an older archive is still waiting to be uploaded.
+failed, for instance), when the backup is incomplete (exit code 8) or when an older archive is still waiting to be uploaded.
 
 ## ♻️ Restoring a Backup
 
-Archives are `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg` (gpg mode) or
-`hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.age` (age mode), in `backup_dir` and on the remote.
+Archives are `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.{gpg|age}`, in `backup_dir` and on the remote
+(older ones have no `_HOST`).
 `scripts/decrypt.sh` detects the format and the encryption (from the name, or from the content).
 
 #### **`.age` archives (age mode)**
 
 From your computer, with the archive and your private key, nothing else:
 ```bash
-rclone copy onedrive:hedgii-backups/hedgii_backup_20261018_020000_HOST.zip.age .
+rclone copy onedrive:hedgii-backups/my-server/hedgii_backup_20261018_020000_HOST.zip.age .
 bash scripts/decrypt.sh --identity hedgii.key hedgii_backup_20261018_020000_HOST.zip.age ./restored
 ```
 
@@ -1035,7 +1044,7 @@ without using disk space. This proves that the archive is intact, **not** that y
 now and then from a trusted Linux machine (or WSL), with `jq`, `rclone` and age installed. It only needs a small configuration file:
 
 ```bash
-echo '{"settings": {"encryption": "age", "rclone_remote": "onedrive:hedgii-backups/",
+echo '{"settings": {"encryption": "age", "rclone_remote": "onedrive:hedgii-backups/my-server/",
   "rclone_config": "'"$HOME"'/.config/rclone/rclone.conf", "sync_method": "rclone",
   "backup_dir": "'"$HOME"'/hedgii-verify"}}' > hedgii-verify.json
 export HEDGII_CONFIG_FILE="$PWD/hedgii-verify.json" HEDGII_LOG_FILE="$PWD/hedgii-verify.log" HEDGII_LOCK_FILE=/tmp/hedgii-verify.lock

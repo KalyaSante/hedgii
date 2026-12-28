@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SECTIONS=(config dependencies keys control disk upload interrupt verify retention gpg names restore tools)
+SECTIONS=(config dependencies keys control disk upload interrupt verify retention incomplete_age incomplete_gpg gpg names restore tools)
 
 for dep in age age-keygen cmp diff flock gpg jq perl python3 rclone rsync tar unzip zip; do
     command -v "$dep" >/dev/null 2>&1 || { echo "Missing dependency: $dep" >&2; exit 1; }
@@ -544,7 +544,7 @@ PY
         else
             check "$label: no archive under its final name" bash -c '! ls "$1" | grep -v "_2020010" | grep -q "\.age$"' _ "$BACKUPS"
             check "$label: old backups untouched" bash -c 'cd "$1" && grep "_2020010" snapshot | sha256sum -c --quiet' _ "$TMP"
-            rm -rf "$TMP"/staging* "$BACKUPS"/*.partial
+            rm -rf "$TMP"/staging* "$BACKUPS"/*.partial "$BACKUPS/hedgii_staging.path"
         fi
         [[ ! -s "$KEYS/spy" ]] || refute "$label: no control key on disk" grep -rqFf "$KEYS/spy" "$TMP" /dev/shm --exclude-dir=keys
         rm -f "$KEYS/spy"
@@ -564,6 +564,19 @@ PY
     check "command ignoring TERM: exits 143, nothing left (got $result)" test "$result" = "143 0"
     check "command ignoring TERM: lock released" flock -n "$HEDGII_LOCK_FILE" true
     check "command ignoring TERM: staging removed" no_staging
+    # Slow cleanup (hundreds of thousands of files): never cut short, it would leave clear data behind
+    slow encrypt; write_config tar.gz
+    printf '#!/bin/sh\ncase "$*" in "-rf "*staging.*) sleep 13 ;; esac\nexec "%s" "$@"\n' "$(command -v rm)" > "$fake/rm"; chmod +x "$fake/rm"
+    result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "TERM with a slow cleanup: exits 143 (got $result)" test "$result" = "143 0"
+    check "TERM with a slow cleanup: staging removed" no_staging
+    # Killed for good: the next run removes the staging of the dead one, and only this one
+    mkdir "$TMP/staging.backup"; echo mine > "$TMP/staging.backup/file"
+    slow encrypt; PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" KILL group "$TMP/flag" bash "$ROOT/hedgii.sh" curl >/dev/null
+    refute "killed run: leaves its staging" no_staging
+    sleep 1; run_rc hedgii curl; check "after a killed run: next run exits 0 (got $rc)" test "$rc" -eq 0
+    check "after a killed run: the staging left behind is removed, nothing else" test "$(cd "$TMP" && echo staging*)" = "staging.backup" -a -s "$TMP/staging.backup/file"
+    rm -rf "$TMP/staging.backup"
     # Right when the staging directory is created
     printf '#!/bin/bash\nout=$("%s" "$@") || exit $?; echo "$out"\n[[ "$*" == *staging.X* ]] && { touch "%s"; sleep 1; }\nexit 0\n' "$(command -v mktemp)" "$TMP/flag" > "$fake/mktemp"; chmod +x "$fake/mktemp"; rm -f "$TMP/flag"
     write_config tar.gz
@@ -648,15 +661,16 @@ section_verify() {
     check "shared remote: with the private key, the newest of all" hedgii verify --remote --identity "$KEYS/main.key"
     check "shared remote: and names it (full check)" logged "SUMMARY verify=success source=remote archive=$foreign"
     # Two servers starting within the same second: neither overwrites the other's archive
-    local host servers="$TMP/servers"; mkdir -p "$servers/fake"
+    local enc host servers="$TMP/servers"; mkdir -p "$servers/fake"
     printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20260301_020000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$servers/fake/date"
-    for host in web-1 'db_2.example.org' ''; do
+    for enc in age gpg; do for host in web-1 'db_2.example.org' ''; do
         printf '#!/bin/sh\necho "%s"\n' "$host" > "$servers/fake/hostname"; chmod +x "$servers/fake/"*
-        write_config tar.gz ".settings.backup_dir = (\$tmp + \"/servers/$host-backups\")"
-        run_rc env PATH="$servers/fake:$PATH" bash "$ROOT/hedgii.sh" curl; check "same second, server '$host': curl exits 0 (got $rc)" test "$rc" -eq 0
-        run_rc hedgii verify --remote; check "same second, server '$host': verify exits 0 (got $rc)" test "$rc" -eq 0
+        write_config tar.gz ".settings.backup_dir = (\$tmp + \"/servers/$host-backups\") $([[ $enc == age ]] || echo "| $GPG_SETTINGS")"
+        run_rc env PATH="$servers/fake:$PATH" bash "$ROOT/hedgii.sh" curl; check "same second, $enc, server '$host': curl exits 0 (got $rc)" test "$rc" -eq 0
+        run_rc hedgii verify --remote; check "same second, $enc, server '$host': verify exits 0 (got $rc)" test "$rc" -eq 0
     done
-    check "same second: one archive per server" test "$(cd "$REMOTE" && echo hedgii_backup_20260301_020000*)" = "hedgii_backup_20260301_020000_db-2-example-org.tar.gz.age hedgii_backup_20260301_020000_unknown.tar.gz.age hedgii_backup_20260301_020000_web-1.tar.gz.age"
+    check "same second, $enc: one archive per server" test "$(cd "$REMOTE" && echo hedgii_backup_20260301_020000*".$enc")" = "hedgii_backup_20260301_020000_db-2-example-org.tar.gz.$enc hedgii_backup_20260301_020000_unknown.tar.gz.$enc hedgii_backup_20260301_020000_web-1.tar.gz.$enc"
+    done
     rm "$REMOTE"/hedgii_backup_20260301_*; write_config zip
     # Its latest archive disappeared from the remote: older ones being fine is not enough
     mv "$REMOTE/$mine" "$TMP/moved"
@@ -722,8 +736,8 @@ PY
     refute "the private key is not logged by verify" grep -rqF "$(grep -v '^#' "$KEYS/main.key")" "$HEDGII_LOG_FILE" "$TMP/run.out" "$TMP/pty.out"
 }
 
-# --- Retention with .gpg and .age side by side ---
-section_retention() {
+# Defines fixtures (8 archives, half .gpg, half .age, one per day) and days (which ones are left)
+retention_fixtures() {
     local i f
     # Alternating formats, one per day; day 4 was never uploaded
     fixtures() {
@@ -741,6 +755,11 @@ section_retention() {
         touch -d '30 days ago' "$BACKUPS/"{hedgii_checksums.sha256,notes.age} "$REMOTE/notes.age"
     }
     days() { find "$1" -maxdepth 1 -name 'hedgii_backup_*' ! -name '*.uploaded' ! -name '*.partial' -printf '%f\n' | sed 's/hedgii_backup_2026010\(.\)_.*/\1/' | sort | tr -d '\n'; }
+}
+
+# --- Retention with .gpg and .age side by side ---
+section_retention() {
+    retention_fixtures
     local enc
     for enc in age gpg; do
         local extra=.; [[ $enc == age ]] || extra="$GPG_SETTINGS"
@@ -762,34 +781,109 @@ section_retention() {
     fixtures; write_config tar.gz; : > "$TMP/run.out"
     run_rc hedgii validate-config
     check "validate-config warns about the .gpg archives that retention will delete" logged 'WARN.*\.gpg'
-    # A missing or incomplete source: the backup is sent, but the older ones may be the only complete
-    # ones, so nothing is deleted, here or on the remote
-    local kind
-    for enc in age gpg; do for kind in missing unreadable; do
-        extra=.; [[ $enc == age ]] || extra="$GPG_SETTINGS"
-        fixtures; : > "$TMP/run.out"; : > "$HEDGII_LOG_FILE"; mkdir -p "$TMP/fake"; rm -f "$TMP/fake/"*
-        write_config tar.gz "$extra | $AGGRESSIVE | .backup_sources += [{source: \"$TMP/disk\", destination: \"disk\", description: \"Unmounted disk\"}]"
-        rm -rf "$TMP/disk"
-        if [[ $kind == unreadable ]]; then
-            mkdir "$TMP/disk"; echo x > "$TMP/disk/x"
-            printf '#!/bin/sh\n"%s" "$@"; rc=$?\ncase " $* " in *" --dry-run "*|*"/src/"*) exit $rc ;; esac\nexit 23\n' "$(command -v rsync)" > "$TMP/fake/rsync"; chmod +x "$TMP/fake/rsync"
-        fi
-        run_rc env PATH="$TMP/fake:$PATH" bash "$ROOT/hedgii.sh" curl
-        check "$enc, $kind source: the backup is still made and sent (got $rc)" test "$rc" -eq 0 -a "$(find "$REMOTE" -newer "$HEDGII_CONFIG_FILE" -name 'hedgii_backup_*' | wc -l)" -eq 1
-        check "$enc, $kind source: no older local archive deleted (kept $(days "$BACKUPS"))" bash -c '[[ "$1" == *12345678* ]]' _ "$(days "$BACKUPS")"
-        check "$enc, $kind source: no older remote archive deleted (kept $(days "$REMOTE"))" bash -c '[[ "$1" == *1235678* ]]' _ "$(days "$REMOTE")"
-        check "$enc, $kind source: ERROR names it (so the notification is a warning)" grep -q "\[ERROR\].*$TMP/disk" "$HEDGII_LOG_FILE"
-        refute "$enc, $kind source: not announced as complete" logged 'status=success|Your data is safe'
-        # Back to normal: retention applies again
-        mkdir -p "$TMP/disk"; sleep 1
-        run_rc hedgii curl
-        check "$enc, $kind source is back: retention applies again (kept $(days "$REMOTE") remotely)" bash -c '[[ "$1" != *1235678* ]]' _ "$(days "$REMOTE")"
-    done; done
     # A full run applies the same policy
     fixtures; write_config tar.gz '.retention = {local_keep_last: 3, local_keep_days: 0}'
     run_rc hedgii curl
     check "full run exits 0 (got $rc)" test "$rc" -eq 0
     check "full run: the new archive counts among the 3 newest (kept $(archives | wc -l))" test "$(archives | wc -l)" -eq 4
+}
+
+# --- A backup that lacks something is sent, says so, and deletes nothing: the older archives may be the
+# --- only complete ones (disk not mounted, dump that fails...) ---
+section_incomplete_age() { check_incomplete age; }
+section_incomplete_gpg() { check_incomplete gpg; }
+check_incomplete() { # <age|gpg>
+    retention_fixtures
+    local enc="$1" extra fake="$TMP/fake" disk="$TMP/disk"; mkdir -p "$fake"
+    local source=".backup_sources += [{source: \"$disk\", destination: \"disk\", description: \"Disk\"}]"
+    prepare() { # <jq filter>
+        extra=.; [[ $enc == age ]] || extra="$GPG_SETTINGS"
+        fixtures; : > "$TMP/run.out"; : > "$HEDGII_LOG_FILE"; rm -f "$fake/"*; rm -rf "$disk"
+        write_config "${fmt:-tar.gz}" "$extra | $AGGRESSIVE | $1"
+    }
+    incomplete() { # <label> <expected in the ERROR line>
+        run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+        check "$enc, $1: exits 8 (got $rc)" test "$rc" -eq 8
+        check "$enc, $1: the backup is still made and sent" test "$(find "$REMOTE" -newer "$HEDGII_CONFIG_FILE" -name 'hedgii_backup_*' | wc -l)" -eq 1
+        check "$enc, $1: no older archive deleted (kept $(days "$BACKUPS" | tail -c 9) and $(days "$REMOTE" | tail -c 8))" bash -c '[[ "$1" == *12345678* && "$2" == *1235678* ]]' _ "$(days "$BACKUPS")" "$(days "$REMOTE")"
+        check "$enc, $1: ERROR says what is missing" grep -qE "\[ERROR\].*$2" "$HEDGII_LOG_FILE"
+        refute "$enc, $1: not announced as complete" logged 'status=success|Your data is safe'
+    }
+    complete() { # <label>
+        run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+        check "$enc, $1: exits 0 (got $rc)" test "$rc" -eq 0
+        check "$enc, $1: retention applies (kept $(days "$REMOTE") remotely)" bash -c '[[ "$1" != *1235678* ]]' _ "$(days "$REMOTE")"
+    }
+    local fmt=tar.gz mode
+    prepare "$source"; incomplete "missing source" "$disk"
+    mkdir "$disk"; echo x > "$disk/x"; sleep 1; complete "source back"
+
+    for mode in copy direct; do
+        prepare "$source | .settings.staging_mode = \"$mode\""
+        mkdir -p "$disk/lost+found"; incomplete "$mode, empty mount point" "$disk"
+        prepare "$source | .settings.staging_mode = \"$mode\" | .backup_sources[1].allow_empty = true"
+        mkdir -p "$disk"; complete "$mode, empty source with allow_empty"
+    done
+
+    prepare "$source"; mkdir "$disk"; echo x > "$disk/x"
+    printf '#!/bin/sh\n"%s" "$@"; rc=$?\ncase " $* " in *" --dry-run "*|*"/src/"*) exit $rc ;; esac\nexit 23\n' "$(command -v rsync)" > "$fake/rsync"; chmod +x "$fake/rsync"
+    incomplete "copy, partial rsync" "$disk"
+
+    prepare '.settings.staging_mode = "direct"'
+    printf '#!/bin/sh\necho "tar: ./data/dir/file.txt: Warning: Cannot open: Permission denied" >&2\nexec "%s" "$@"\n' "$(command -v tar)" > "$fake/tar"; chmod +x "$fake/tar"
+    incomplete "direct tar.gz, unreadable file" "unreadable"
+    fmt=zip; prepare '.settings.staging_mode = "direct"'
+    printf '#!/bin/sh\n"%s" "$@"; rc=$?\nprintf "\\tzip warning: could not open for reading: ./data/dir/file.txt\\n" >&2\n[ $rc -eq 0 ] && exit 18\nexit $rc\n' "$(command -v zip)" > "$fake/zip"; chmod +x "$fake/zip"
+    incomplete "direct zip, unreadable file" "unreadable"; fmt=tar.gz
+
+    # The disk goes away between the listing and the archive: not the usual vanished log file
+    prepare "$source | .settings.staging_mode = \"direct\""; mkdir "$disk"; echo x > "$disk/x"
+    printf '#!/bin/sh\n[ -d "%s" ] && mv "%s" "%s.off"\nexec "%s" "$@"\n' "$disk" "$disk" "$disk" "$(command -v tar)" > "$fake/tar"; chmod +x "$fake/tar"
+    incomplete "direct, disk lost during the run" "$disk"; rm -rf "$disk.off"
+    # A file that vanishes while rsync lists the source (exit code 24): the others are backed up
+    prepare '.settings.staging_mode = "direct"'
+    printf '#!/bin/sh\n"%s" "$@" || exit $?\ncase " $* " in *" --dry-run "*) echo "file has vanished: \"/x\"" >&2; exit 24 ;; esac\n' "$(command -v rsync)" > "$fake/rsync"; chmod +x "$fake/rsync"
+    complete "direct, file vanished during the listing"
+    check "$enc, direct, file vanished during the listing: the source is in the archive" grep -q '1/1 file sources successful' "$TMP/run.out"
+
+    # A command writes in the directory where a source goes: in direct mode this source can't be placed
+    prepare '.settings.staging_mode = "direct" | .custom_commands[0].output_file = "data/extra.txt"'
+    incomplete "direct, destination already taken" "$SRC"
+    prepare '.settings.staging_mode = "copy" | .custom_commands[0].output_file = "data/extra.txt"'
+    complete "copy, command and source in the same directory"
+
+    # Commands that are allowed to fail: only the ones whose output is required count
+    local dump='.custom_commands[0].continue_on_error = true | .custom_commands[0].command = "echo half; exit 1"'
+    prepare "$dump"; incomplete "failed dump" "Fake dump"
+    prepare "$dump | .custom_commands[0].command = \"true\""; incomplete "empty dump" "Fake dump"
+    prepare "$dump | .custom_commands[0].output_file = \"system/docker.txt\""; complete "failed side command"
+    prepare "$dump | .custom_commands[0].output_file = \"system/list.txt\" | .custom_commands[0].require_output = true"; incomplete "failed command with require_output" "Fake dump"
+    prepare "$dump | .custom_commands[0].require_output = false"; complete "failed dump declared optional"
+
+    # Pruning by hand is not a way around
+    prepare "$source"; run_rc hedgii curl; : > "$TMP/run.out"
+    run_rc hedgii prune
+    check "$enc, prune after an incomplete backup: exits 8 (got $rc)" test "$rc" -eq 8
+    check "$enc, prune after an incomplete backup: deletes nothing" bash -c '[[ "$1" == *12345678* && "$2" == *1235678* ]]' _ "$(days "$BACKUPS")" "$(days "$REMOTE")"
+    check "$enc, prune after an incomplete backup: says why" logged "$disk"
+    : > "$TMP/run.out"; run_rc hedgii peek; check "$enc, peek says that retention is suspended" logged "WARN.*suspended.*$disk"
+    run_rc hedgii prune --dry-run; check "$enc, prune --dry-run still lists (got $rc)" test "$rc" -eq 0
+    run_rc hedgii prune --force
+    check "$enc, prune --force: exits 0 (got $rc)" test "$rc" -eq 0
+    check "$enc, prune --force: applies retention" bash -c '[[ "$1" != *1235678* ]]' _ "$(days "$REMOTE")"
+    # Incomplete, then not uploaded: prune by hand is suspended too, and works again after a complete run
+    prepare "$source | .settings.rclone_remote = \"missing:x/\""
+    run_rc hedgii curl; check "$enc, incomplete and not sent: exits 4 (got $rc)" test "$rc" -eq 4
+    run_rc hedgii prune; check "$enc, incomplete and not sent: prune exits 8 (got $rc)" test "$rc" -eq 8
+    mkdir "$disk"; echo x > "$disk/x"; write_config tar.gz "$extra | $AGGRESSIVE | $source"; sleep 1
+    run_rc hedgii curl; run_rc hedgii prune
+    check "$enc, complete again: prune exits 0 (got $rc)" test "$rc" -eq 0
+    # Said before the first backup too
+    prepare "$source"; run_rc hedgii validate-config
+    check "$enc, validate-config: WARN about a missing source (got $rc)" bash -c '[[ $1 -eq 0 ]] && grep -q "WARN.*$2" "$3"' _ "$rc" "$disk" "$TMP/run.out"
+    mkdir "$disk"; : > "$TMP/run.out"; run_rc hedgii validate-config
+    check "$enc, validate-config: WARN about an empty source" logged "WARN.*$disk"
+    sleep 1
 }
 
 # --- gpg mode: same gpg calls as before, age never involved ---
@@ -841,6 +935,14 @@ EOF
 
 # --- Non-ASCII, spaces, quotes, newlines in file names ---
 section_names() {
+    # zip -@ reads one name per line and can't take these: said clearly, with the right count
+    mkdir -p "$TMP/cr"; echo x > "$TMP/cr/"$'mid\rdle.txt'; echo x > "$TMP/cr/"$'end\r'; echo x > "$TMP/cr/ok"
+    write_config zip '.settings.staging_mode = "direct" | .backup_sources[0].source = ($tmp + "/cr")'; : > "$TMP/run.out"
+    run_rc hedgii curl; check "direct zip, carriage returns in names: ERROR with the count (got $rc)" logged 'ERROR.*2 file name\(s\) with a newline or a carriage return'
+    refute "direct zip, carriage returns in names: no misleading WARN" logged 'vanished or unreadable'
+    write_config tar.gz '.settings.staging_mode = "direct" | .backup_sources[0].source = ($tmp + "/cr")'; run_rc hedgii curl
+    check "direct tar.gz, carriage returns in names: restored" bash -c 'age -d -i "$1" "$2" | tar -tzf - | grep -c "end\|mid" | grep -qx 2' _ "$KEYS/main.key" "$(newest tar.gz.age)"
+    sleep 1
     local names=("logo_carré.png" "über.txt" "日本語.txt" "emoji 🦔.txt" "with space.txt" "quote'd \"x\".txt" "-dash.txt" 'back\#123slash.txt')
     local n mode fmt archive out locale
     mkdir -p "$SRC/été/日本" "$SRC/zz"
