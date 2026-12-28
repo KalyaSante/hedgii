@@ -668,6 +668,13 @@ cleanup_staging() {
     mkdir -p "$(dirname "$staging_base")"
     staging_dir=$(mktemp -d "${staging_base%/}.XXXXXX") || return 1
     chmod 700 "$staging_dir"
+    # Direct mode keeps its file lists next to it. Created right now, without -p: staging is often in
+    # /tmp, where another user could prepare this directory (links to files of root, false lists).
+    if [[ "$(get_staging_mode)" == "direct" ]] && ! mkdir -m 700 "$staging_dir.lists"; then
+        hedgii_log "ERROR" "Cannot create $staging_dir.lists" >&2
+        rm -rf "$staging_dir"
+        return 1
+    fi
     hedgii_log "INFO" "Created clean staging directory: $staging_dir" >&2
 
     echo "$staging_dir"
@@ -698,15 +705,22 @@ build_rsync_excludes() {
 source_dry_run() {
     local source="$1" index="$2" list_file="${3:-/dev/null}" empty out
     build_rsync_excludes "$index"
-    empty=$(mktemp -d)
+    empty=$(mktemp -d) && [[ -d "$empty" ]] || return 4    # never compared with "/"
     if ! out=$(LC_ALL=C rsync -a -8 --dry-run --stats --out-format='%i|%n' \
         ${RSYNC_EXCLUDES[@]+"${RSYNC_EXCLUDES[@]}"} "$source/" "$empty/" 2>>"$LOG_FILE"); then
         rmdir "$empty"
         return 1
     fi
     rmdir "$empty"
-    grep -E '^.{11}\|' <<<"$out" > "$list_file" || true
-    sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.'
+    # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
+    # In a UTF-8 locale, grep would take these lines for binary data and drop them without failing.
+    # (No here-string: bash may put it in a temporary file, and fail like an empty list on a full disk.)
+    printf '%s\n' "$out" | LC_ALL=C grep -aE '^.{11}\|' > "$list_file" || true
+    if [[ "$list_file" != /dev/null ]]; then
+        # Really all there? A list cut short means files missing from the backup.
+        [[ "$(wc -l < "$list_file")" == "$(printf '%s\n' "$out" | LC_ALL=C grep -acE '^.{11}\|')" ]] || return 4
+    fi
+    printf '%s\n' "$out" | sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' | tr -d ',.'
 }
 
 get_staging_mode() {
@@ -794,14 +808,18 @@ check_space_before_archive() {
 # the same exclusions as a copy.
 DIRECT_BYTES=0
 DIRECT_FILES=0
+staging_full() {
+    hedgii_log "ERROR" "Cannot write the file lists in $1.lists (disk full?): stopping, the backup would lack files. Direct mode needs about 200 bytes per file there: see settings.staging_dir"
+    exit $EXIT_NO_SPACE
+}
+
 stage_direct_source() {
     local source="$1" dest_relative="$2" staging_dir="$3" source_index="$4"
-    local lists_dir="$staging_dir.lists" items bytes
-    mkdir -p "$lists_dir"
-    items=$(mktemp "$lists_dir/items.XXXXXX")
-    if ! bytes=$(source_dry_run "$source" "$source_index" "$items"); then
-        return 1
-    fi
+    local lists_dir="$staging_dir.lists" items bytes list_rc=0
+    items=$(mktemp "$lists_dir/items.XXXXXX") || staging_full "$staging_dir"
+    bytes=$(source_dry_run "$source" "$source_index" "$items") || list_rc=$?
+    [[ $list_rc -ne 4 ]] || staging_full "$staging_dir"
+    [[ $list_rc -eq 0 ]] || return 1
     ln -s "$(realpath "$source")" "$staging_dir/$dest_relative"
 
     # NUL-separated list of "./<dest>/<name>": decodes rsync's \#ooo escapes, skips sockets,
@@ -824,8 +842,9 @@ stage_direct_source() {
             $files++ if $type eq "f";
             print $fh "./$dest/$name\0";
         }
+        close($fh) or die "$out: $!";    # a full disk may only show up here
         print "$files $dropped\n";
-    ' "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items") || return 1
+    ' -- "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items" 2>>"$LOG_FILE") || staging_full "$staging_dir"
     read -r files dropped <<<"$counts"
     if [[ "$dropped" -gt 0 ]]; then
         hedgii_log "ERROR" "  $dropped file name(s) with a newline skipped in $source: ZIP can't store them in direct mode, use tar.gz or copy mode"
@@ -833,6 +852,33 @@ stage_direct_source() {
     DIRECT_FILES=$((DIRECT_FILES + files))
     DIRECT_BYTES=$((DIRECT_BYTES + ${bytes:-0}))
     rm -f "$items"
+}
+
+# Where a source or a command output goes in staging, into SAFE_DESTINATION. Not always where the
+# configuration says:
+# - through a symbolic link (web/uploads, when the source of "web" holds a link "uploads") or "..", the
+#   data would be missing from the archive, and written into the live files;
+# - in direct mode, a source can't be linked where something already is.
+# The data is then saved in another folder of the archive, and it is said loudly.
+SAFE_DESTINATION=""
+RELOCATED=()
+choose_destination() { # <staging dir> <destination> <other place> <what> [non-empty: must not exist yet]
+    local staging_dir="$1" destination="$2" what="$4" must_be_free="${5:-}" root target reason=""
+    while [[ "$destination" == ?*/ ]]; do destination="${destination%/}"; done    # "web/" is "web"
+    SAFE_DESTINATION="$destination"
+    root=$(realpath -m "$staging_dir")
+    target=$(realpath -m -s "$root/$destination")    # -s: ".." applied, links not followed
+    if [[ "$target" != "$root" && "$target" != "$root/"* ]]; then
+        reason="is outside of the backup"
+    elif [[ "$(realpath -m "$root/$destination")" != "$target" ]]; then
+        reason="goes through a symbolic link of another source"
+    elif [[ -n "$must_be_free" && -e "$target" ]]; then
+        reason="is already used by a command or another source"
+    fi
+    [[ -n "$reason" ]] || return 0
+    SAFE_DESTINATION="hedgii_relocated/$3"
+    RELOCATED+=("$what: in $SAFE_DESTINATION instead of $destination")
+    hedgii_log "ERROR" "Destination '$destination' $reason: $what is saved in '$SAFE_DESTINATION'. Give it a destination of its own"
 }
 
 # Copy resource intelligently
@@ -843,9 +889,6 @@ copy_resource() {
     local staging_dir="$4"
     local source_index="${5:-}"
 
-    local dest_full="$staging_dir/$dest_relative"
-    local dest_dir=$(dirname "$dest_full")
-
     hedgii_log "INFO" "Processing: $description"
     hedgii_log "INFO" "  Source: $source → $dest_relative"
 
@@ -854,7 +897,18 @@ copy_resource() {
         return 1
     fi
 
-    mkdir -p "$dest_dir"
+    # A file sent to "configs/", or to the directory of another source, goes into it with its name.
+    # Its place must be free: it could be a file of the same name, or a link to production.
+    local linked=""
+    if [[ ! -d "$source" && ( "$dest_relative" == */ || -d "$staging_dir/$dest_relative" ) ]]; then
+        dest_relative+="/$(basename "$source")"
+        linked=1
+    fi
+    [[ -d "$source" && "$(get_staging_mode)" == "direct" ]] && linked=1
+    choose_destination "$staging_dir" "$dest_relative" "source_$source_index/$(basename "$source")" "$source" "$linked"
+    dest_relative="$SAFE_DESTINATION"
+    local dest_full="$staging_dir/$dest_relative"
+    mkdir -p "$(dirname "$dest_full")"
 
     if [[ -d "$source" && "$(get_staging_mode)" == "direct" ]]; then
         stage_direct_source "$source" "$dest_relative" "$staging_dir" "$source_index"
@@ -988,6 +1042,8 @@ execute_custom_commands() {
         hedgii_log "INFO" "🔧 Executing: $description"
         hedgii_log "INFO" "  Command: $command"
         hedgii_log "INFO" "  Output: $output_file"
+        choose_destination "$staging_dir" "$output_file" "command_$i/$(basename "$output_file")" "$description"
+        output_file="$SAFE_DESTINATION"
 
         # Create output directory in staging
         local output_path="$staging_dir/$(dirname "$output_file")"
@@ -1052,6 +1108,11 @@ generate_backup_report() {
     local staging_dir="$1"
     local report_file="$staging_dir/hedgii_backup_report.txt"
 
+    local relocated_section=""
+    if [[ ${#RELOCATED[@]} -gt 0 ]]; then
+        relocated_section=$'\n📦 SAVED ELSEWHERE THAN CONFIGURED (see the ERROR lines of the log):\n'"$(printf -- '- %s\n' "${RELOCATED[@]}")"$'\n'
+    fi
+
     hedgii_log "INFO" "Generating kawaii backup report..."
 
     cat > "$report_file" << EOF
@@ -1069,7 +1130,7 @@ Total size: $(human_size $(( $(du -sb "$staging_dir" | cut -f1) + DIRECT_BYTES )
 
 📁 BACKUP CONTENTS:
 $(find "$staging_dir" -type f -exec ls -lh {} \; | head -20)
-
+${relocated_section}
 🔧 CUSTOM COMMANDS EXECUTED:
 $(jq -r '.custom_commands[]? | "- " + .description + " → " + .output_file' "$CONFIG_FILE" 2>/dev/null || echo "No custom commands")
 
@@ -1112,13 +1173,20 @@ encrypt_staging() {
     if [[ -d "$staging_dir.lists" ]]; then
         file_list="$staging_dir.lists/archive.files"   # not *.list: read by the glob below
         # NUL-separated, "./" prefix: same member names as the recursive tar of copy mode
-        { (cd "$staging_dir" && find . -mindepth 1 ! -type l -print0)
-          cat "$staging_dir.lists/"*.list; } > "$file_list"
+        if ! { (cd "$staging_dir" && find . -mindepth 1 ! -type l -print0) \
+            && find "$staging_dir.lists" -maxdepth 1 -name '*.list' -exec cat {} +; } > "$file_list"; then
+            hedgii_log "ERROR" "Cannot write the list of files to archive in $staging_dir.lists (disk full?)" >&2
+            return 1
+        fi
     fi
 
     local archiver archiver_err
     local -a status=()
-    archiver_err=$(mktemp)
+    if ! archiver_err=$(mktemp); then
+        # Without it the archiver doesn't even start, and an empty archive would look fine
+        hedgii_log "ERROR" "Cannot create a temporary file (disk full?), nothing archived" >&2
+        return 1
+    fi
     # PIPESTATUS tells which side failed. The { } || true keeps set -e from exiting before it is read.
     if [[ "$archive_extension" == "zip" ]]; then
         archiver="zip"
@@ -1136,13 +1204,14 @@ encrypt_staging() {
     else
         archiver="tar"
         hedgii_log "INFO" "🦔 Creating TAR.GZ archive..." >&2
+        # LC_ALL=C: the messages of tar are counted below, and it translates them in other locales
         { if [[ -n "$file_list" ]]; then
             # Direct mode reads live files listed earlier: one that vanished since (rotated log)
             # or can't be read is reported and left out instead of failing the archive
-            tar -czf - -C "$staging_dir" --no-recursion --null --verbatim-files-from --ignore-failed-read \
+            LC_ALL=C tar -czf - -C "$staging_dir" --no-recursion --null --verbatim-files-from --ignore-failed-read \
                 -T "$file_list" 2>>"$archiver_err"
           else
-            tar -czf - -C "$staging_dir" . 2>>"$archiver_err"
+            LC_ALL=C tar -czf - -C "$staging_dir" . 2>>"$archiver_err"
           fi | gpg --symmetric --cipher-algo AES256 --batch --yes \
                 --passphrase-file "$passphrase_file" \
                 --output "$encrypted_file" 2>>"$LOG_FILE"
@@ -1292,7 +1361,9 @@ prune_remote() {
         "rclone")
             local remote
             remote=$(jq -r '.settings.rclone_remote // "onedrive:hedgii-backups/"' "$CONFIG_FILE")
-            local args=(--min-age "${days}d" --include 'hedgii_backup_*')
+            # Leading "/": this folder only. rclone delete is recursive, and the subfolders may belong to
+            # other servers.
+            local args=(--min-age "${days}d" --include '/hedgii_backup_*')
             [[ "$mode" == "dry-run" ]] && args+=(--dry-run)
             hedgii_log "INFO" "Remote retention: deleting backups older than ${days} days on $remote"
             hedgii_rclone delete "$remote" "${args[@]}" || hedgii_log "WARN" "Remote retention failed"
@@ -1607,7 +1678,7 @@ verify_archive() {
                 hedgii_log "ERROR" "ZIP integrity test failed"
                 return 1
             fi
-            listing=$(unzip -Z1 "$work_dir/archive" | grep -v '/$' || true)
+            listing=$(unzip -Z1 "$work_dir/archive" | LC_ALL=C grep -av '/$' || true)
             unzip -p "$work_dir/archive" hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             rm -f "$work_dir/archive"
             ;;
@@ -1629,7 +1700,7 @@ verify_archive() {
             fi
             # Regular files and hard links: in direct mode tar stores the second name of a
             # hard-linked file (Maildir messages in two folders...) as an "h" entry
-            listing=$(grep '^[-h]' "$work_dir/listing" || true)
+            listing=$(LC_ALL=C grep -a '^[-h]' "$work_dir/listing" || true)
             gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive" 2>>"$LOG_FILE" \
                 | tar -xzf - -O ./hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             ;;
@@ -1644,7 +1715,7 @@ verify_archive() {
         return 1
     fi
     expected=$(sed -n 's/^Total files: *\([0-9][0-9]*\).*/\1/p' "$report_file" | head -n1)
-    actual=$(grep -c . <<<"$listing" || true)
+    actual=$(printf '%s\n' "$listing" | LC_ALL=C grep -ac . || true)
     # Fewer files than reported means data is missing. More is possible (zip follows symlinks).
     # In direct mode the report is written before the archive, from a listing of live files: some
     # can vanish before tar reads them (the backup log has a WARN for those), so it's a warning.

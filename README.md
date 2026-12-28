@@ -229,7 +229,7 @@ Define which files and directories to include in your backup:
 
 **Parameters:**
 - `source` *(string, required)*: Absolute path to file or directory to backup
-- `destination` *(string, required)*: Relative path in backup archive (no leading slash)
+- `destination` *(string, required)*: Relative path in backup archive (no leading slash). Give each source its own: a destination that goes through a symbolic link of another source (`web/uploads` when the site holds a link `uploads`) or leaves the archive (`../x`) can't be used, nor, in `direct` mode, one inside another source. The data is then saved in `hedgii_relocated/`, with an `[ERROR]` in the log and a note in the backup report
 - `description` *(string, required)*: Human-readable description for logs (kawaii emojis encouraged! ✨)
 
 **Notes:**
@@ -340,7 +340,7 @@ Control Hedgii's behavior and sync options:
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
-- `remote_keep_days` (`0` = disabled): with rclone, runs `rclone delete <remote> --min-age <N>d --include 'hedgii_backup_*'`. Not supported with the OneDrive client (a warning is logged).
+- `remote_keep_days` (`0` = disabled): with rclone, runs `rclone delete <remote> --min-age <N>d --include '/hedgii_backup_*'` (this folder only, not its subfolders). Not supported with the OneDrive client (a warning is logged).
 - The copy placed in the OneDrive sync folder is always removed after each run.
 - `hedgii prune [--dry-run]` applies the policy on demand; `hedgii peek` shows archive count and disk usage.
 

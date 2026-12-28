@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-cleanup() { [[ -n "${HTTP_PID:-}" ]] && kill "$HTTP_PID" 2>/dev/null; [[ -n "${KEEP_TMP:-}" ]] || rm -rf "$TMP"; }
+cleanup() { [[ -z "${SMALL:-}" ]] || $SUDO umount "$SMALL" 2>/dev/null || true; [[ -n "${HTTP_PID:-}" ]] && kill "$HTTP_PID" 2>/dev/null; [[ -n "${KEEP_TMP:-}" ]] || rm -rf "$TMP"; }
 trap cleanup EXIT
 
 for dep in diff gpg jq rclone rsync tar unzip zip flock; do
@@ -94,11 +94,16 @@ names=("logo_carré.png" "über.txt" "日本.txt" "with space.txt" 'back\#123sla
 for n in "${names[@]}"; do echo "$n" > "$INTL/$n"; done
 nl_name=$'new\nline.txt'
 echo "newline" > "$INTL/$nl_name"
+# rsync escapes some bytes of UTF-8 names (É, œ, 日...), which leaves invalid UTF-8 in its list: in a
+# UTF-8 locale, these files, and everything in directories with such a name, used to be left out
+# without a word
+echo "accent" > "$INTL/École.txt"; mkdir -p "$SRC2/École"; echo "inside" > "$SRC2/École/inside.txt"
+names+=("École.txt" "../École/inside.txt")
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$INTL/app.sock"
 for fmt in tar.gz zip; do
     write_config "$fmt" "test:$REMOTE/" '.settings.staging_mode = "direct"'
     : > "$HEDGII_LOG_FILE"
-    rc=0; hedgii curl || rc=$?
+    rc=0; LANG=C.UTF-8 LC_ALL='' hedgii curl || rc=$?
     check "direct $fmt, special names: curl exits 0 (got $rc)" test "$rc" -eq 0
     archive=$(newest_archive "$fmt")
     out="$TMP/restore-intl-$fmt"
@@ -111,7 +116,14 @@ for fmt in tar.gz zip; do
 done
 check "direct tar.gz: name with a newline restored" test -f "$TMP/restore-intl-tar.gz/second/intl/$nl_name"
 check "direct zip: name with a newline reported as skipped" grep -q "with a newline skipped" "$TMP/run.out"
-rm -rf "$INTL"
+# A name in another encoding must not make verify fail on a good archive
+mkdir -p "$TMP/latin1"; echo "latin1" > "$TMP/latin1/"$'caf\xe9.txt'
+for fmt in tar.gz zip; do
+    write_config "$fmt" "test:$REMOTE/" '.backup_sources = [{source: ($tmp + "/latin1"), destination: "latin1", description: "Latin-1 name"}]'
+    hedgii curl || ko "backup with a latin1 name ($fmt)"
+    check "$fmt, latin1 name in a UTF-8 locale: verify passes" env LANG=C.UTF-8 LC_ALL= bash "$ROOT/hedgii.sh" verify --local
+done
+rm -rf "$INTL" "$SRC2/École"
 
 # verify streams tar.gz (no extra disk), needs the decrypted copy for zip and the download for
 # remote, and checks that space before starting (#31)
@@ -146,6 +158,8 @@ for fmt in tar.gz zip; do
     echo "rotated soon" > "$SRC1/nested/rotated.log"
     # Removes the file after the dry run listed it, right before the real archiver reads it
     printf '#!/bin/sh\nrm -f "%s"\nexec "%s" "$@"\n' "$SRC1/nested/rotated.log" "$(command -v "$archiver")" > "$TMP/vanishbin/$archiver"
+    # tar translates its messages: hide the ones Hedgii would not understand, as on a French server
+    [[ "$archiver" == tar ]] && sed -i '1a [ "$LC_ALL" = C ] || exec 2>/dev/null' "$TMP/vanishbin/tar"
     chmod +x "$TMP/vanishbin/$archiver"
     write_config "$fmt" "test:$REMOTE/" '.settings.staging_mode = "direct"'
     : > "$HEDGII_LOG_FILE"
@@ -225,6 +239,141 @@ uploaded=$(find "$BACKUPS" -name 'hedgii_backup_*.gpg.uploaded' | wc -l)
 total=$(find "$BACKUPS" -name 'hedgii_backup_*.gpg' | wc -l)
 check "retention keeps 2 uploaded archives (got $uploaded)" test "$uploaded" -eq 2
 check "retention keeps the non-uploaded archive (got $total total)" test "$total" -eq 3
+
+# A destination inside another source, through one of its symbolic links, or with "..": the data used to
+# be missing from the archive, without a word, and to be written into the live files
+LIVE="$TMP/live"; mkdir -p "$LIVE/site/api" "$LIVE/elsewhere" "$LIVE/photos" "$LIVE/api" "$LIVE/media"
+echo index > "$LIVE/site/index.html"; echo old > "$LIVE/site/api/old.txt"; echo api > "$LIVE/api/new.txt"
+echo media > "$LIVE/media/clip.txt"; echo single > "$LIVE/single.conf"
+ln -s "$LIVE/elsewhere" "$LIVE/site/uploads"; ln -s ../elsewhere "$LIVE/site/media"
+for i in 1 2 3; do echo "photo $i" > "$LIVE/photos/$i.jpg"; done
+live_state() { (cd "$LIVE" && find . | sort && find . -type f -exec sha256sum {} + | sort); }
+live_state > "$TMP/live.before"
+for mode in copy direct; do for fmt in tar.gz zip; do
+    label="$mode $fmt, destination inside another source"
+    write_config "$fmt" "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [
+        {source: \"$LIVE/site\", destination: \"web\", description: \"Site\"},
+        {source: \"$LIVE/photos\", destination: \"web/uploads\", description: \"Photos\"},
+        {source: \"$LIVE/media\", destination: \"web/media\", description: \"Media\"},
+        {source: \"$LIVE/api\", destination: \"web/api\", description: \"API\"},
+        {source: \"$LIVE/single.conf\", destination: \"../outside.conf\", description: \"One file\"}]
+        | .custom_commands[0].output_file = \"../dump.sql\""
+    : > "$HEDGII_LOG_FILE"
+    hedgii curl || ko "$label: first run"
+    sleep 1; rc=0; hedgii curl || rc=$?   # the first one used to leave links in the live files
+    check "$label: curl exits 0 (got $rc)" test "$rc" -eq 0
+    out="$TMP/restore-inside-$mode-$fmt"
+    rc=0; bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive "$fmt")" "$out" >>"$TMP/run.out" 2>&1 || rc=$?
+    check "$label: restored (got $rc)" test "$rc" -eq 0
+    check "$label: every photo is there" test "$(find "$out" -name '[123].jpg' | wc -l)" -eq 3
+    check "$label: the nested directory is there" test "$(find "$out" -name new.txt | wc -l)" -eq 1 -a "$(find "$out" -name old.txt | wc -l)" -eq 1
+    check "$label: the one behind a relative link too" test "$(find "$out" -name clip.txt | wc -l)" -eq 1
+    check "$label: \"..\" destinations are there" test "$(find "$out" -name single.conf -o -name dump.sql | wc -l)" -eq 2
+    check "$label: live files untouched" diff "$TMP/live.before" <(live_state)
+    check "$label: nothing written next to staging" test ! -e "$TMP/outside.conf" -a ! -e "$TMP/dump.sql"
+    check "$label: ERROR says where the photos are" grep -q "\[ERROR\].*web/uploads.*hedgii_relocated" "$HEDGII_LOG_FILE"
+    check "$label: the report too" grep -q "$LIVE/photos.*hedgii_relocated" "$out/hedgii_backup_report.txt"
+    check "$label: verify passes" hedgii verify --local
+done; done
+# In direct mode, a destination already taken by a command can't be a link to the source
+write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .custom_commands[0].output_file = \"first/extra.txt\""
+sleep 1; hedgii curl || ko "direct, destination taken by a command"
+bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-taken" >>"$TMP/run.out" 2>&1
+check "direct, destination taken by a command: the source is in the archive" test "$(find "$TMP/restore-taken" -name first.txt | wc -l)" -eq 1 -a -f "$TMP/restore-taken/first/extra.txt"
+rm -rf "$LIVE"
+
+# A destination with a trailing slash is the same directory
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources[0].destination = \"first/\""
+    sleep 1; hedgii curl || ko "$mode, trailing slash"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-slash-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, destination with a trailing slash: in the archive, at its place" test -f "$TMP/restore-slash-$mode/first/nested/first.txt"
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources[0].destination = \"-first\""
+    sleep 1; hedgii curl || ko "$mode, leading dash"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-dash-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, destination that looks like an option: in the archive, at its place" test -f "$TMP/restore-dash-$mode/-first/nested/first.txt"
+done
+
+# Single files with a trailing slash: the directory they go to, not their new name
+mkdir "$TMP/confs"; for i in 1 2 3; do echo "conf $i" > "$TMP/confs/$i.conf"; done
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [range(1; 4) | {source: \"$TMP/confs/\\(.).conf\", destination: \"configs/\", description: \"File\"}]"
+    sleep 1; hedgii curl || ko "$mode, several files to one directory"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-files-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, several files to one directory: all there, with their names" diff -r "$TMP/confs" "$TMP/restore-files-$mode/configs"
+done
+
+# Two files of the same name to one directory: both are kept
+mkdir -p "$TMP/same/a" "$TMP/same/b"; echo one > "$TMP/same/a/app.env"; echo two > "$TMP/same/b/app.env"
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [(\"a\", \"b\") | {source: \"$TMP/same/\\(.)/app.env\", destination: \"env/\", description: \"File\"}]"
+    sleep 1; : > "$TMP/run.out"; hedgii curl || ko "$mode, two files of the same name to one directory"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-same-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, two files of the same name to one directory: both restored" test "$(find "$TMP/restore-same-$mode" -name app.env -exec cat {} + | sort | tr '\n' ' ')" = "one two "
+    check "$mode, two files of the same name to one directory: ERROR" grep -q 'ERROR.*app.env.*hedgii_relocated' "$TMP/run.out"
+done
+
+# A file sent to the directory of another source, which has a link of that name: production is not written to
+mkdir "$TMP/site"; ln -s "$TMP/live.conf" "$TMP/site/app.conf"; mkdir "$TMP/other"; echo other > "$TMP/other/app.conf"
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [{source: \"$TMP/site\", destination: \"site\", description: \"Site\"}, {source: \"$TMP/other/app.conf\", destination: \"site\", description: \"File\"}]"
+    sleep 1; echo production > "$TMP/live.conf"; hedgii curl || ko "$mode, file sent to the directory of another source"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-site-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, file sent to the directory of another source: production untouched" test "$(cat "$TMP/live.conf")" = production
+    check "$mode, file sent to the directory of another source: restored" grep -rqx other "$TMP/restore-site-$mode"
+done
+
+# No usable temporary directory when archiving: a failure, not an empty archive
+printf '#!/bin/sh\n[ $# -eq 0 ] || case "$*" in "-p "*) ;; *) exec "%s" "$@" ;; esac\n[ -e "%s/collected" ] && { echo "mktemp: No space left on device" >&2; exit 1; }\nexec "%s" "$@"\n' "$(command -v mktemp)" "$TMP" "$(command -v mktemp)" > "$TMP/fakebin/mktemp"
+printf '#!/bin/sh\ntouch "%s/collected"; exec "%s" "$@"\n' "$TMP" "$(command -v du)" > "$TMP/fakebin/du"; mv "$TMP/fakebin/tar" "$TMP/fake-tar"; chmod +x "$TMP/fakebin/"*
+for fmt in tar.gz zip; do
+    rm -f "$TMP/collected"; write_config "$fmt" "test:$REMOTE/"; before=$(newest_archive "$fmt"); sleep 1
+    rc=0; PATH="$TMP/fakebin:$PATH" bash "$ROOT/hedgii.sh" curl >>"$TMP/run.out" 2>&1 || rc=$?
+    check "$fmt, no temporary directory left: exits 3, no archive (got $rc)" test "$rc" -eq 3 -a "$(newest_archive "$fmt")" = "$before"
+done
+rm -f "$TMP/fakebin/mktemp" "$TMP/fakebin/du"; mv "$TMP/fake-tar" "$TMP/fakebin/tar"
+
+# Direct mode keeps its file lists next to staging, in a shared directory: nobody else can prepare them
+mkdir "$TMP/shared"; chmod 1777 "$TMP/shared"
+write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .settings.staging_dir = \"$TMP/shared/st\" | .custom_commands[0].command = \"stat -c '%a %n' $TMP/shared/st.*; echo x\" | .custom_commands[0].output_file = \"modes.txt\""
+sleep 1; hedgii curl || ko "direct, shared staging parent"
+bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-shared" >>"$TMP/run.out" 2>&1
+check "direct: the directory of the lists is private, and there before any command runs" bash -c 'grep -q "\.lists$" "$1" && ! grep -qv "^700 \|^x$" "$1"' _ "$TMP/restore-shared/modes.txt"
+
+# Direct mode with a full staging disk: the file lists are cut short. Never a success with files missing.
+SUDO=""; [[ $EUID -eq 0 ]] || SUDO="sudo -n"
+mkdir -p "$TMP/small" "$TMP/many"; (cd "$TMP/many" && seq -f 'a-quite-long-file-name-to-fill-the-list-%05.0f.txt' 6000 | xargs touch)
+if $SUDO mount -t tmpfs -o size=2m,mode=777 tmpfs "$TMP/small" 2>/dev/null; then
+    SMALL="$TMP/small"
+    for fmt in tar.gz zip; do for size in 8 60 250 400 500 700 900 1300; do
+        $SUDO mount -o "remount,size=${size}k" "$SMALL"
+        write_config "$fmt" "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .settings.min_free_space_ratio = 0 | .settings.staging_dir = \"$SMALL/st\" | .custom_commands = [] | .backup_sources = [{source: \"$TMP/many\", destination: \"many\", description: \"Many files\"}]"
+        : > "$HEDGII_LOG_FILE"; before=$(newest_archive "$fmt"); sleep 1
+        rc=0; TMPDIR="$SMALL" hedgii curl || rc=$?
+        archive=$(newest_archive "$fmt"); files=none
+        if [[ "$archive" != "$before" ]]; then
+            gpg --batch -q --passphrase-file "$TMP/passphrase" -d "$archive" > "$TMP/plain"
+            files=$( (if [[ "$fmt" == zip ]]; then unzip -Z1 "$TMP/plain"; else tar -tzf "$TMP/plain"; fi) 2>/dev/null | grep -c 'long-file-name') || true
+        fi
+        check "direct $fmt, ${size}k of staging: complete, or a failure (code $rc, $files files)" bash -c '[[ "$2" == 6000 || ( "$1" -ne 0 && "$2" == none ) ]]' _ "$rc" "$files"
+    done; done
+    $SUDO umount "$SMALL"; SMALL=""
+else
+    [[ -z "${CI:-}" ]] || ko "full staging disk: can't mount a tmpfs"
+    echo "skip - full staging disk (needs root or passwordless sudo)"
+fi
+rm -rf "$TMP/many"
+
+# Remote retention stays in its folder: the ones below may belong to other servers
+mkdir -p "$REMOTE/other-server/deep"
+for f in "$REMOTE" "$REMOTE/other-server" "$REMOTE/other-server/deep"; do
+    echo old > "$f/hedgii_backup_20200101_000000.tar.gz.gpg"; touch -d '2020-01-01' "$f/hedgii_backup_20200101_000000.tar.gz.gpg"
+done
+write_config tar.gz "test:$REMOTE/" '.retention = {local_keep_last: 9, local_keep_days: 9, remote_keep_days: 30}'
+check "prune with remote_keep_days exits 0" hedgii prune
+check "remote retention deletes the old archive of its own folder" test ! -e "$REMOTE/hedgii_backup_20200101_000000.tar.gz.gpg"
+check "remote retention leaves the archives of the subfolders" test -e "$REMOTE/other-server/hedgii_backup_20200101_000000.tar.gz.gpg" -a -e "$REMOTE/other-server/deep/hedgii_backup_20200101_000000.tar.gz.gpg"
+write_config tar.gz "test:$REMOTE/"
 
 # verify: healthy archive passes, truncated archive fails
 check "verify --local passes on a healthy archive" hedgii verify --local
