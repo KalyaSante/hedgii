@@ -8,7 +8,7 @@ TMP="$(mktemp -d)"
 cleanup() { [[ -n "${HTTP_PID:-}" ]] && kill "$HTTP_PID" 2>/dev/null; [[ -n "${KEEP_TMP:-}" ]] || rm -rf "$TMP"; }
 trap cleanup EXIT
 
-for dep in diff gpg jq rclone rsync tar unzip zip flock; do
+for dep in age age-keygen diff gpg jq rclone rsync tar unzip zip flock; do
     command -v "$dep" >/dev/null 2>&1 || { echo "Missing dependency: $dep" >&2; exit 1; }
 done
 
@@ -81,6 +81,36 @@ ln -s nested/first.txt "$SRC1/link-to-first"
 ln "$SRC1/nested/first.txt" "$SRC1/nested/hardlink.txt"
 roundtrip zip zip '.settings.staging_mode = "direct"' direct-zip
 roundtrip tar.gz tar.gz '.settings.staging_mode = "direct"' direct-tar
+# age mode (#35): same round trips, restored with the private key and nothing else. The server side
+# (config) only knows the public keys. Failure cases are in tests/age.sh.
+age-keygen -pq > "$TMP/age-main.key" 2>/dev/null
+age-keygen -pq > "$TMP/age-spare.key" 2>/dev/null
+{ echo "# main key, then spare key"; age-keygen -y "$TMP/age-main.key"; age-keygen -y "$TMP/age-spare.key"; } > "$TMP/recipients.txt"
+AGE_SETTINGS='.settings.encryption = "age" | .settings.age_recipients_file = ($tmp + "/recipients.txt") | del(.settings.encrypt_passphrase_file)'
+newest_age_archive() { find "$BACKUPS" -maxdepth 1 -name "hedgii_backup_*.$1.age" -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-; }
+roundtrip_age() { # <format> <staging mode>
+    local label="age $2 $1" out="$TMP/restore-age-$2-$1" archive
+    write_config "$1" "test:$REMOTE/" "$AGE_SETTINGS | .settings.staging_mode = \"$2\""
+    check "$label: curl exits 0" hedgii curl
+    archive=$(newest_age_archive "$1")
+    check "$label: archive created" test -n "$archive"
+    check "$label: same archive uploaded" cmp -s "$archive" "$REMOTE/$(basename "$archive")"
+    check "$label: archive is not world-readable" test "$(stat -c %a "$archive")" = 600
+    check "$label: decrypt.sh restores with the private key, without a Hedgii config" \
+        bash "$ROOT/scripts/decrypt.sh" --identity "$TMP/age-main.key" "$archive" "$out"
+    check "$label: first source restored" diff -r "$SRC1/nested" "$out/first/nested"
+    check "$label: exclusions applied" test ! -e "$out/first/ignored.skipme" -a ! -e "$out/first/node_modules" -a ! -e "$out/second/local.only"
+    check "$label: second source restored" cmp -s "$SRC2/second.txt" "$out/second/second.txt"
+    check "$label: dump contains stdout only" test "$(cat "$out/databases/dump.sql")" = "dump-data"
+    check "$label: the spare key restores too" \
+        bash "$ROOT/scripts/decrypt.sh" --identity="$TMP/age-spare.key" "$archive" "$out-spare"
+    check "$label: both keys restore the same content" diff -r "$out" "$out-spare"
+    check "$label: staging removed after run" test -z "$(find "$TMP" -maxdepth 1 -name 'staging.*' -print -quit)"
+    check "$label: verify passes on the server, without a key" hedgii verify --remote --archive "$(basename "$archive")"
+    check "$label: full verify passes with the private key" hedgii verify --remote --identity "$TMP/age-main.key" --archive "$(basename "$archive")"
+}
+for mode in copy direct; do for fmt in zip tar.gz; do roundtrip_age "$fmt" "$mode"; done; done
+rm -f "$BACKUPS"/hedgii_backup_*.age "$BACKUPS"/hedgii_backup_*.age.uploaded "$REMOTE"/hedgii_backup_*.age   # the counts below are about .gpg archives
 check "direct-tar: internal symlink kept as a symlink" test -L "$TMP/restore-direct-tar/first/link-to-first"
 check "direct mode: report counts the source files" grep -q '^Total files: 5$' "$TMP/restore-direct-tar/hedgii_backup_report.txt"
 check "direct-tar: hard link stored as a link entry" bash -c 'gpg --batch -q --passphrase-file "$1" -d "$2" | tar -tvzf - | grep -q "^h.*hardlink.txt"' _ "$TMP/passphrase" "$(newest_archive tar.gz)"
