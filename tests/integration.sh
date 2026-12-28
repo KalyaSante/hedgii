@@ -338,6 +338,26 @@ for mode in copy direct; do
     check "$mode, several files to one directory: all there, with their names" diff -r "$TMP/confs" "$TMP/restore-files-$mode/configs"
 done
 
+# Two files of the same name to one directory: both are kept
+mkdir -p "$TMP/same/a" "$TMP/same/b"; echo one > "$TMP/same/a/app.env"; echo two > "$TMP/same/b/app.env"
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [(\"a\", \"b\") | {source: \"$TMP/same/\\(.)/app.env\", destination: \"env/\", description: \"File\"}]"
+    sleep 1; : > "$TMP/run.out"; hedgii curl || ko "$mode, two files of the same name to one directory"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-same-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, two files of the same name to one directory: both restored" test "$(find "$TMP/restore-same-$mode" -name app.env -exec cat {} + | sort | tr '\n' ' ')" = "one two "
+    check "$mode, two files of the same name to one directory: ERROR" grep -q 'ERROR.*app.env.*hedgii_relocated' "$TMP/run.out"
+done
+
+# A file sent to the directory of another source, which has a link of that name: production is not written to
+mkdir "$TMP/site"; ln -s "$TMP/live.conf" "$TMP/site/app.conf"; mkdir "$TMP/other"; echo other > "$TMP/other/app.conf"
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources = [{source: \"$TMP/site\", destination: \"site\", description: \"Site\"}, {source: \"$TMP/other/app.conf\", destination: \"site\", description: \"File\"}]"
+    sleep 1; echo production > "$TMP/live.conf"; hedgii curl || ko "$mode, file sent to the directory of another source"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-site-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, file sent to the directory of another source: production untouched" test "$(cat "$TMP/live.conf")" = production
+    check "$mode, file sent to the directory of another source: restored" grep -rqx other "$TMP/restore-site-$mode"
+done
+
 # No usable temporary directory when archiving: a failure, not an empty archive
 printf '#!/bin/sh\n[ $# -eq 0 ] || case "$*" in "-p "*) ;; *) exec "%s" "$@" ;; esac\n[ -e "%s/collected" ] && { echo "mktemp: No space left on device" >&2; exit 1; }\nexec "%s" "$@"\n' "$(command -v mktemp)" "$TMP" "$(command -v mktemp)" > "$TMP/fakebin/mktemp"
 printf '#!/bin/sh\ntouch "%s/collected"; exec "%s" "$@"\n' "$TMP" "$(command -v du)" > "$TMP/fakebin/du"; mv "$TMP/fakebin/tar" "$TMP/fake-tar"; chmod +x "$TMP/fakebin/"*
