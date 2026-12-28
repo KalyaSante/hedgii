@@ -177,22 +177,30 @@ section_dependencies() {
     local tools="$TMP/tools" fake="$TMP/fake" v
     old_backups; write_config tar.gz "$AGGRESSIVE"; snapshot
     mkdir -p "$tools" "$fake"
-    # Every tool of the PATH except age
-    local dir f
-    local -a dirs; IFS=: read -ra dirs <<<"$PATH"
-    for dir in "${dirs[@]}"; do
-        for f in "$dir"/*; do
-            [[ -f "$f" && -x "$f" && "${f##*/}" != age* && ! -e "$tools/${f##*/}" ]] && ln -s "$f" "$tools/${f##*/}"
+    # The same PATH without age: directories that hold it are replaced by links to their other tools.
+    # "without <tool...>" sets NO_PATH.
+    without() {
+        local dir f tool copy skip; local -a dirs; IFS=: read -ra dirs <<<"$PATH"
+        NO_PATH=""
+        for dir in "${dirs[@]}"; do
+            skip=""; for tool in "$@"; do [[ ! -e "$dir/$tool" ]] || skip=1; done
+            if [[ -n "$skip" ]]; then
+                copy=$(mktemp -d "$tools/XXXXXX")
+                for f in "$dir"/*; do [[ " $* " == *" ${f##*/} "* ]] || ln -s "$f" "$copy/"; done
+                dir="$copy"
+            fi
+            NO_PATH+="${NO_PATH:+:}$dir"
         done
-    done
+    }
     : > "$TMP/collected"
-    run_rc env PATH="$tools" bash "$ROOT/hedgii.sh" curl
+    without age age-keygen
+    run_rc env PATH="$NO_PATH" bash "$ROOT/hedgii.sh" curl
     check "age missing: curl exits 1 (got $rc)" test "$rc" -eq 1
     check "age missing: named in the message" logged 'Missing dependency: age'
-    run_rc env PATH="$tools" bash "$ROOT/hedgii.sh" validate-config
+    run_rc env PATH="$NO_PATH" bash "$ROOT/hedgii.sh" validate-config
     check "age missing: validate-config exits 1 (got $rc)" test "$rc" -eq 1
-    ln -s "$REAL_AGE" "$tools/age"
-    run_rc env PATH="$tools" bash "$ROOT/hedgii.sh" curl
+    without age-keygen
+    run_rc env PATH="$NO_PATH" bash "$ROOT/hedgii.sh" curl
     check "age-keygen missing: curl exits 1 (got $rc)" test "$rc" -eq 1
     check "age-keygen missing: named in the message" logged 'Missing dependency: age-keygen'
 
@@ -218,8 +226,8 @@ section_dependencies() {
         check "age '$v': accepted (got $rc)" test "$rc" -eq 0
     done
     # The other way round: age mode doesn't need gpg, gpg mode doesn't need age
-    ln -s "$REAL_KEYGEN" "$tools/age-keygen"; rm -f "$tools/gpg"
-    run_rc env PATH="$tools" bash "$ROOT/hedgii.sh" curl
+    without gpg
+    run_rc env PATH="$NO_PATH" bash "$ROOT/hedgii.sh" curl
     check "age mode without gpg installed: curl exits 0 (got $rc)" test "$rc" -eq 0
 }
 
@@ -301,6 +309,7 @@ EOF
             run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
             check "$1 ($fmt): curl exits 0 (got $rc)" test "$rc" -eq 0
         done
+        sleep 1   # names have a one second resolution
     }
     sabotage 'pass'; healthy "same fake age, archive left intact"
     broken() { # <label>
@@ -326,6 +335,7 @@ EOF
     # Encryption itself fails, with and without partial output
     printf '#!/bin/sh\ncase "$*" in *--version*|"-r "*"-o"*) ;; esac\nfor a; do [ "$a" = -o ] && { cat >/dev/null; exit 1; }; done\nexec "%s" "$@"\n' "$REAL_AGE" > "$fake/age"
     broken "age fails"
+    check "age fails: reported as an encryption failure" logged 'Encryption failed \(age exit code 1\)'
     printf '#!/bin/sh\nfor a; do [ "$a" = -o ] && kill -9 $$; done\nexec "%s" "$@"\n' "$REAL_AGE" > "$fake/age"
     broken "age killed"
     printf '#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec "%s" "$@"\n' "$REAL_AGE" > "$fake/age"
@@ -343,14 +353,34 @@ EOF
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
     check "tar.gz cut short with exit code 0: curl exits 3 (got $rc)" test "$rc" -eq 3
     check "tar.gz cut short with exit code 0: nothing kept" unchanged
+    # Config switched from gpg to age while the backup runs: the public keys were never loaded
+    rm -f "$fake/"*
+    write_config tar.gz "$AGGRESSIVE"; cp "$HEDGII_CONFIG_FILE" "$TMP/age.json"
+    write_config tar.gz "$GPG_SETTINGS | $AGGRESSIVE | .custom_commands[0].command = \"cp \(\$tmp)/age.json \(\$tmp)/config.json; echo x\""; snapshot
+    run_rc hedgii curl
+    check "mode switched during the run: curl exits 3 (got $rc)" test "$rc" -eq 3
+    check "mode switched during the run: nothing kept" unchanged
+    # An archive of this name already exists (clock set back...): never overwritten
+    rm -f "$fake/"*; mkdir -p "$fake"
+    printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20200103_000000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$fake/date"; chmod +x "$fake/date"
+    write_config tar.gz "$AGGRESSIVE"; snapshot
+    run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+    check "archive name already taken: curl exits 3 (got $rc)" test "$rc" -eq 3
+    check "archive name already taken: old backup untouched" unchanged
     # The checksum can't be recorded
     rm -f "$fake/"*
     healthy "no sabotage"
     write_config tar.gz "$AGGRESSIVE"; snapshot
-    printf '#!/bin/sh\nexit 1\n' > "$fake/sha256sum"; chmod +x "$fake/sha256sum"
+    # Fails on anything bigger than a public key
+    printf '#!/bin/bash\nf=$(mktemp); cat > "$f"; if [[ $(stat -c %%s "$f") -gt 2500 ]]; then rm "$f"; exit 1; fi; "%s" < "$f"; rm "$f"\n' "$(command -v sha256sum)" > "$fake/sha256sum"; chmod +x "$fake/sha256sum"
     rc=0; PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl >>"$TMP/run.out" 2>&1 || rc=$?
     check "checksum failure: curl exits 3 (got $rc)" test "$rc" -eq 3
     check "checksum failure: nothing kept" unchanged
+    rm -f "$fake/"* "$BACKUPS/hedgii_checksums.sha256"; mkdir "$BACKUPS/hedgii_checksums.sha256"; snapshot
+    run_rc hedgii curl
+    check "checksums file not writable: curl exits 3 (got $rc)" test "$rc" -eq 3
+    check "checksums file not writable: nothing kept" unchanged
+    rmdir "$BACKUPS/hedgii_checksums.sha256"
 }
 
 # --- Disk full while encrypting ---
@@ -472,7 +502,7 @@ PY
         else
             check "$label: no archive under its final name" bash -c '! ls "$1" | grep -v "_2020010" | grep -q "\.age$"' _ "$BACKUPS"
             check "$label: old backups untouched" bash -c 'cd "$1" && grep "_2020010" snapshot | sha256sum -c --quiet' _ "$TMP"
-            rm -rf "$TMP"/staging*
+            rm -rf "$TMP"/staging* "$BACKUPS"/*.partial
         fi
         [[ ! -s "$KEYS/spy" ]] || refute "$label: no control key on disk" grep -rqFf "$KEYS/spy" "$TMP" /dev/shm --exclude-dir=keys
         rm -f "$KEYS/spy"
@@ -487,7 +517,8 @@ PY
     run_rc hedgii curl
     check "next run exits 0 (got $rc)" test "$rc" -eq 0
     refute "next run removes the .partial file" bash -c 'ls "$1" | grep -q "\.partial$"' _ "$BACKUPS"
-    # The exit code and the failure ping are those of a failed run
+    # The exit code is the usual one of a signal
+    sleep 1
     slow encrypt
     write_config tar.gz; : > "$TMP/run.out"
     result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
@@ -505,9 +536,11 @@ section_verify() {
         check "$fmt: checksums file usable with sha256sum -c" bash -c 'cd "$1" && sha256sum -c --quiet --ignore-missing hedgii_checksums.sha256' _ "$BACKUPS"
         : > "$TMP/run.out"
         check "$fmt: verify --local" hedgii verify --local --archive "$name"
-        check "$fmt: verify says it did not decrypt" logged 'not decrypted|without decrypting'
+        check "$fmt: verify says it did not decrypt" logged 'Not decrypted'
         check "$fmt: verify --remote" hedgii verify --remote --archive "$name"
+        : > "$TMP/run.out"
         check "$fmt: verify --local --identity" hedgii verify --local --identity "$KEYS/main.key" --archive "$name"
+        check "$fmt: private key used on the backup server itself: WARN" logged 'WARN.*should not be here'
         check "$fmt: verify --remote --identity=spare" hedgii verify --remote --identity="$KEYS/spare.key" --archive "$name"
         run_rc hedgii verify --local --identity "$KEYS/other.key" --archive "$name"
         check "$fmt: wrong private key exits 6 (got $rc)" test "$rc" -eq 6
@@ -532,6 +565,12 @@ section_verify() {
         done
         check "$fmt: verify passes again on the restored file" hedgii verify --remote --archive "$name"
     done
+    # A trusted machine: another config, its own empty backup_dir, no public key, only the remote in common
+    write_config tar.gz '.settings.backup_dir = ($tmp + "/pc-backups") | .settings.age_recipients_file = "/nonexistent" | del(.backup_sources, .custom_commands)'
+    : > "$TMP/run.out"
+    check "full verify from another machine" hedgii verify --identity "$KEYS/main.key"
+    refute "full verify from another machine: no WARN" logged WARN
+    write_config zip
     check "newest archive found on the remote" hedgii verify --remote
     check "newest archive found locally" hedgii verify --local
     check "verify leaves no temp dir" no_staging
@@ -566,7 +605,7 @@ section_verify() {
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" verify --remote
     check "remote read error exits 6 (got $rc)" test "$rc" -eq 6
     # Passphrase-protected private key: asked once, on the terminal
-    cat > "$TMP/pty.py" <<'PY'
+    cat > "$TMP/answer.py" <<'PY'
 import os, pty, sys, time
 pw, cmd = sys.argv[1], sys.argv[2:]
 pid, fd = pty.fork()
@@ -584,12 +623,12 @@ rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 sys.stdout.write(buf.decode(errors="replace")); print("PROMPTS", buf.lower().count(b"enter passphrase")); sys.exit(rc)
 PY
     write_config tar.gz; hedgii curl || ko "backup for the protected key"
-    run_rc python3 "$TMP/pty.py" "correct horse" age -p -o "$KEYS/protected.key" "$KEYS/main.key"
+    run_rc python3 "$TMP/answer.py" "correct horse" age -p -o "$KEYS/protected.key" "$KEYS/main.key"
     check "protected key created" test -s "$KEYS/protected.key"
-    rc=0; python3 "$TMP/pty.py" "correct horse" bash "$ROOT/hedgii.sh" verify --local --identity "$KEYS/protected.key" > "$TMP/pty.out" 2>&1 || rc=$?
+    rc=0; python3 "$TMP/answer.py" "correct horse" bash "$ROOT/hedgii.sh" verify --local --identity "$KEYS/protected.key" > "$TMP/pty.out" 2>&1 || rc=$?
     check "verify with a protected private key (got $rc)" test "$rc" -eq 0
     check "the passphrase is asked once" grep -q '^PROMPTS 1' "$TMP/pty.out"
-    run_rc python3 "$TMP/pty.py" "wrong" bash "$ROOT/hedgii.sh" verify --local --identity "$KEYS/protected.key"
+    run_rc python3 "$TMP/answer.py" "wrong" bash "$ROOT/hedgii.sh" verify --local --identity "$KEYS/protected.key"
     check "protected key, wrong passphrase: non-zero (got $rc)" test "$rc" -ne 0
     refute "the private key is not logged by verify" grep -rqF "$(grep -v '^#' "$KEYS/main.key")" "$HEDGII_LOG_FILE" "$TMP/run.out" "$TMP/pty.out"
 }
@@ -687,7 +726,8 @@ section_names() {
     mkdir -p "$SRC/été/日本"
     for n in "${names[@]}"; do echo "content of $n" > "$SRC/été/日本/$n"; done
     for mode in copy direct; do for fmt in tar.gz zip; do
-        [[ "$fmt" == tar.gz ]] && echo nl > "$SRC/été/"$'new\nline.txt' || rm -f "$SRC/été/"$'new\nline.txt'
+        # Newline: only where the report of the archive counts such a file once (direct mode)
+        [[ "$mode $fmt" == "direct tar.gz" ]] && echo nl > "$SRC/été/"$'new\nline.txt' || rm -f "$SRC/été/"$'new\nline.txt'
         write_config "$fmt" ".settings.staging_mode = \"$mode\""
         # As under cron: no locale set
         run_rc env -u LANG -u LC_ALL -u LC_CTYPE bash "$ROOT/hedgii.sh" curl
@@ -697,6 +737,7 @@ section_names() {
         check "$mode $fmt: decrypt.sh exits 0 (got $rc)" test "$rc" -eq 0
         check "$mode $fmt: restored tree identical, names included" diff -r "$SRC" "$out/data"
         check "$mode $fmt: full verify finds every file" hedgii verify --local --identity "$KEYS/main.key"
+        sleep 1
     done; done
     # Non-ASCII paths for the keys and the backups themselves
     mkdir -p "$TMP/clés 🔑" "$TMP/sauvegardes été"
@@ -760,7 +801,7 @@ section_tools() {
 
     # recover_key.sh: no key here, and no new passphrase created
     write_config tar.gz '.settings.encrypt_passphrase_file = ($tmp + "/new-passphrase")'; : > "$TMP/run.out"
-    rc=0; yes y 2>/dev/null | head -5 | bash "$ROOT/scripts/recover_key.sh" >>"$TMP/run.out" 2>&1 || rc=$?
+    rc=0; bash "$ROOT/scripts/recover_key.sh" < <(printf 'y\nnew\n') >>"$TMP/run.out" 2>&1 || rc=$?
     check "recover_key.sh in age mode exits 0 (got $rc)" test "$rc" -eq 0
     check "recover_key.sh in age mode: says the private key is not on the server" logged 'private key'
     check "recover_key.sh in age mode creates no passphrase" test ! -e "$TMP/new-passphrase"

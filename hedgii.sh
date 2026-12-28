@@ -8,7 +8,17 @@ umask 077
 
 STAGING_DIR=""
 ENCRYPTED_FILE=""
+AGE_PARTIAL=""      # age archive being written, not validated yet
+AGE_IDENTITY=""     # age private key in use (control key, or the one given to verify): memory only
+INTERRUPTIBLE=""    # set in the backup process of the age mode (see run_interruptible)
 cleanup_on_exit() {
+    if [[ -n "$INTERRUPTIBLE" ]]; then
+        trap '' INT TERM HUP    # a second signal must not stop the cleanup (rm inherits this)
+    fi
+    AGE_IDENTITY=""
+    if [[ -n "$AGE_PARTIAL" ]]; then
+        rm -f "$AGE_PARTIAL"
+    fi
     if [[ -n "${STAGING_DIR:-}" ]]; then
         rm -rf "$STAGING_DIR" "$STAGING_DIR.lists"
     fi
@@ -88,9 +98,185 @@ hedgii_log() {
     echo "$clean_message" >> "$LOG_FILE"
 }
 
-# Check dependencies
+# ---- Encryption mode ----
+# gpg: symmetric, the passphrase file both encrypts and decrypts (default, historical mode)
+# age: post-quantum public keys (ML-KEM-768 + X25519). The private key never touches this machine.
+AGE_MIN_VERSION="1.3.1"
+
+# Prints gpg or age. Anything else is an error: never a silent fallback to another mode.
+get_encryption() {
+    local mode
+    mode=$(jq -r 'if (.settings | type) == "object" and (.settings | has("encryption"))
+        then (.settings.encryption | if type == "string" then . else tojson end) else "gpg" end' "$CONFIG_FILE" 2>/dev/null) || {
+        hedgii_log "ERROR" "Cannot read $CONFIG_FILE (invalid JSON?)" >&2
+        return 1
+    }
+    case "$mode" in
+        gpg|age) echo "$mode" ;;
+        *) hedgii_log "ERROR" "Unknown settings.encryption '$mode' (expected \"gpg\" or \"age\")" >&2; return 1 ;;
+    esac
+}
+
+# require_age <binary...>: each one is installed and recent enough for post-quantum keys. Debian 13
+# ships age 1.2.1, and age and age-keygen can come from two different installs: check them all.
+require_age() {
+    local bin version
+    for bin in "$@"; do
+        if ! command -v "$bin" >/dev/null 2>&1; then
+            hedgii_log "ERROR" "Missing dependency: $bin (>= $AGE_MIN_VERSION)"
+            hedgii_log "INFO" "Install the pinned version: sudo bash scripts/install-age.sh (from the Hedgii checkout)"
+            return 1
+        fi
+        version=$("$bin" --version 2>/dev/null | head -n1) || version=""
+        if [[ ! "$version" =~ ^v?([0-9]+(\.[0-9]+)+) ]] \
+            || [[ "$(printf '%s\n%s\n' "$AGE_MIN_VERSION" "${BASH_REMATCH[1]}" | sort -V | head -n1)" != "$AGE_MIN_VERSION" ]]; then
+            hedgii_log "ERROR" "$(command -v "$bin") is version '${version:-unknown}', post-quantum keys need $AGE_MIN_VERSION or later"
+            hedgii_log "INFO" "Install the pinned version: sudo bash scripts/install-age.sh (from the Hedgii checkout)"
+            return 1
+        fi
+    done
+}
+
+# Read settings.age_recipients_file into AGE_RECIPIENTS. Only post-quantum public keys are accepted.
+# Error messages never quote the file: a rejected line may be a secret.
+AGE_RECIPIENTS=()
+load_age_recipients() {
+    local file line number=0 secrets known
+    AGE_RECIPIENTS=()
+    file=$(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_FILE")
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        hedgii_log "ERROR" "Public key file not found or unreadable: $file (settings.age_recipients_file)"
+        return 1
+    fi
+    # NUL bytes are dropped first, to also see a key in a UTF-16 file. Counted (not grep -q) so that
+    # pipefail can't turn a match into a failure.
+    secrets=$(tr -d '\000' < "$file" | LC_ALL=C grep -iac 'AGE-SECRET-KEY') || secrets="${secrets:-error}"
+    if [[ "$secrets" != 0 ]]; then
+        hedgii_log "ERROR" "$file contains a PRIVATE key (AGE-SECRET-KEY): it must never be on this machine"
+        hedgii_log "INFO" "Remove it, consider it compromised, generate a new pair elsewhere and only copy the public key (age1pq1...) here"
+        return 1
+    fi
+    if ! tr -d '\000' < "$file" | cmp -s - "$file"; then
+        hedgii_log "ERROR" "$file is not a plain text file (saved as UTF-16?)"
+        return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        number=$((number + 1))
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ ! "$line" =~ ^age1pq1[023456789acdefghjklmnpqrstuvwxyz]+$ ]]; then
+            if [[ "$line" == age1* && "$line" != age1pq1* ]]; then
+                hedgii_log "ERROR" "$file line $number: not a post-quantum public key (expected age1pq1..., made by age-keygen -pq)"
+            else
+                hedgii_log "ERROR" "$file line $number: not a valid post-quantum public key (age1pq1...)"
+            fi
+            return 1
+        fi
+        # Real encryption test: age checks the length and the checksum of the key
+        if ! age -r "$line" </dev/null >/dev/null 2>&1; then
+            hedgii_log "ERROR" "$file line $number: public key refused by age (mistyped or truncated)"
+            return 1
+        fi
+        for known in ${AGE_RECIPIENTS[@]+"${AGE_RECIPIENTS[@]}"}; do
+            [[ "$known" == "$line" ]] && continue 2
+        done
+        AGE_RECIPIENTS+=("$line")
+    done < "$file"
+    if [[ ${#AGE_RECIPIENTS[@]} -eq 0 ]]; then
+        hedgii_log "ERROR" "No public key in $file"
+        return 1
+    fi
+    # Whoever can write this file can make every future backup unreadable for its owner
+    if [[ -n "$(find -L "$file" -maxdepth 0 -perm /022 -print 2>/dev/null)" ]]; then
+        hedgii_log "WARN" "$file is writable by other users, fix it: chmod 644 $file"
+    fi
+}
+
+# Short ids of the loaded public keys, to compare with: age-keygen -y KEY | tr -d '\n' | sha256sum
+age_recipient_ids() {
+    local recipient
+    for recipient in "${AGE_RECIPIENTS[@]}"; do
+        printf '%s' "$recipient" | sha256sum | cut -c1-16
+    done | paste -sd ' ' -
+}
+
+# Decrypt an age file on stdout with AGE_IDENTITY. The key goes through a pipe written by a shell
+# builtin: no file, no process argument, no environment variable, and no trace with bash -x.
+age_decrypt() {
+    local rc=0 xtrace=""
+    [[ $- == *x* ]] && xtrace=1
+    set +x
+    age -d -i <(printf '%s\n' "$AGE_IDENTITY") -- "$1" || rc=$?
+    [[ -z "$xtrace" ]] || set -x
+    return $rc
+}
+
+# Create the control key: a single-use key added to the recipients of an archive, to prove right
+# away that it decrypts. The private part stays in AGE_IDENTITY, the public part goes to
+# AGE_CONTROL_RECIPIENT.
+AGE_CONTROL_RECIPIENT=""
+age_new_control_key() {
+    local rc=0 xtrace=""
+    [[ $- == *x* ]] && xtrace=1
+    set +x
+    ulimit -c 0 2>/dev/null || true    # no core dump: it would hold the key
+    AGE_CONTROL_RECIPIENT=""
+    AGE_IDENTITY=$(age-keygen -pq 2>/dev/null | grep '^AGE-SECRET-KEY-PQ-1') || rc=1
+    if [[ $rc -eq 0 ]]; then
+        AGE_CONTROL_RECIPIENT=$(printf '%s\n' "$AGE_IDENTITY" | age-keygen -y 2>/dev/null) || rc=1
+    fi
+    [[ "$AGE_CONTROL_RECIPIENT" == age1pq1* ]] || rc=1
+    [[ $rc -eq 0 ]] || AGE_IDENTITY=""
+    [[ -z "$xtrace" ]] || set -x
+    return $rc
+}
+
+# ---- Checksums of the age archives ----
+# Without the private key, this is how the server recognizes its archives later (hedgii verify).
+# One line per archive in sha256sum format, kept after retention removed the local copy.
+checksums_file() {
+    echo "$(get_backup_dir)/hedgii_checksums.sha256"
+}
+
+file_sha256() { # <file>, or stdin
+    local sum
+    sum=$(sha256sum < "${1:-/dev/stdin}") || return 1
+    sum="${sum%% *}"
+    [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+    echo "$sum"
+}
+
+# Written to a new file then renamed: a full disk can't damage the existing one
+record_checksum() { # <archive name> <sha256>
+    local file tmp
+    file=$(checksums_file)
+    tmp=$(mktemp "$file.XXXXXX") || return 1
+    if { [[ ! -e "$file" ]] || cat "$file" > "$tmp"; } && printf '%s  %s\n' "$2" "$1" >> "$tmp" && mv -f "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+recorded_checksum() { # <archive name>
+    local file
+    file=$(checksums_file)
+    [[ -r "$file" ]] || return 0
+    NAME="$1" awk '$2 == ENVIRON["NAME"] { sum = $1 } END { print sum }' "$file"
+}
+
+# Check dependencies. $1 = "verify": in age mode, only what every archive type needs.
 check_dependencies() {
+    local encryption="gpg"
+    if command -v jq >/dev/null 2>&1 && [[ -f "$CONFIG_FILE" ]]; then
+        encryption=$(get_encryption) || exit $EXIT_CONFIG_ERROR
+    fi
     local deps=("jq" "gpg" "rsync")
+    if [[ "$encryption" == "age" ]]; then
+        deps=("jq")
+        [[ "${1:-}" == "verify" ]] || deps+=("rsync")
+    fi
     # Direct mode decodes rsync's file list with perl (perl-base is essential on Debian)
     if [[ "$(jq -r '.settings.staging_mode // "copy"' "$CONFIG_FILE" 2>/dev/null)" == "direct" ]]; then
         deps+=("perl")
@@ -122,6 +308,10 @@ check_dependencies() {
         hedgii_log "ERROR" "Config file not found: $CONFIG_FILE"
         hedgii_log "INFO" "Copy config/hedgii_config.json.example to $CONFIG_FILE"
         exit $EXIT_CONFIG_ERROR
+    fi
+
+    if [[ "$encryption" == "age" && "${1:-}" != "verify" ]]; then
+        require_age age age-keygen || exit $EXIT_CONFIG_ERROR
     fi
 }
 
@@ -1052,6 +1242,12 @@ generate_backup_report() {
     local staging_dir="$1"
     local report_file="$staging_dir/hedgii_backup_report.txt"
 
+    # age mode only: which private keys can restore this archive
+    local encryption_section=""
+    if [[ ${#AGE_RECIPIENTS[@]} -gt 0 ]]; then
+        encryption_section=$'\n🔐 ENCRYPTION:\n'"age (post-quantum), public key id: $(age_recipient_ids)"$'\n'
+    fi
+
     hedgii_log "INFO" "Generating kawaii backup report..."
 
     cat > "$report_file" << EOF
@@ -1075,7 +1271,7 @@ $(jq -r '.custom_commands[]? | "- " + .description + " → " + .output_file' "$C
 
 🔄 SYNC METHOD:
 $(get_sync_method)
-
+${encryption_section}
 📋 CONFIGURATION USED:
 $(cat "$CONFIG_FILE" | jq '.')
 
@@ -1085,12 +1281,69 @@ EOF
     hedgii_log "INFO" "Report generated: hedgii_backup_report.txt"
 }
 
+# Encryption side of the archive pipeline: stdin → <output file>
+encrypt_stream() {
+    local encryption="$1" output="$2" passphrase_file="$3" recipient
+    if [[ "$encryption" == "age" ]]; then
+        local -a args=(-r "$AGE_CONTROL_RECIPIENT")
+        for recipient in "${AGE_RECIPIENTS[@]}"; do
+            args+=(-r "$recipient")
+        done
+        age "${args[@]}" -o "$output"
+    else
+        gpg --symmetric --cipher-algo AES256 --batch --yes \
+            --passphrase-file "$passphrase_file" \
+            --output "$output"
+    fi
+}
+
+# Last step of an age backup: decrypt the whole archive with the control key, record its checksum,
+# and only then give it its final name. The server can't look inside the archive after that, so for
+# TAR.GZ the content is listed in the same pass (ZIP can't be read as a stream).
+validate_age_archive() {
+    local partial="$1" final="$2" sum
+    local -a status=()
+    if [[ "$final" == *.tar.gz.age ]]; then
+        { age_decrypt "$partial" 2>>"$LOG_FILE" | tar -tzf - >/dev/null 2>>"$LOG_FILE"
+          status=("${PIPESTATUS[@]}"); } || true
+    else
+        { age_decrypt "$partial" 2>>"$LOG_FILE" | cat >/dev/null
+          status=("${PIPESTATUS[@]}"); } || true
+    fi
+    AGE_IDENTITY=""
+    if [[ "${status[0]:-1}" -ne 0 ]]; then
+        hedgii_log "ERROR" "Control failed: the archive does not decrypt entirely (age exit code ${status[0]:-?})" >&2
+        return 1
+    fi
+    if [[ "${status[1]:-1}" -ne 0 ]]; then
+        hedgii_log "ERROR" "Control failed: the decrypted archive is damaged ($(basename "$final"))" >&2
+        return 1
+    fi
+    # Flushed to disk before being announced as safe: some write errors only show up here
+    if ! sync "$partial" 2>>"$LOG_FILE"; then
+        hedgii_log "ERROR" "Cannot flush the archive to disk" >&2
+        return 1
+    fi
+    if ! sum=$(file_sha256 "$partial") || ! record_checksum "$(basename "$final")" "$sum"; then
+        hedgii_log "ERROR" "Cannot record the checksum of the archive in $(checksums_file)" >&2
+        return 1
+    fi
+    if ! mv "$partial" "$final"; then
+        hedgii_log "ERROR" "Cannot rename the archive to $final" >&2
+        return 1
+    fi
+    AGE_PARTIAL=""
+    hedgii_log "INFO" "Control passed: archive decrypted entirely with a single-use key, now destroyed (sha256 $sum)" >&2
+}
+
 # Encrypt the staging directory with format choice - CORRECTED VERSION
 encrypt_staging() {
     local staging_dir="$1"
     local backup_dir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$CONFIG_FILE")
     local passphrase_file=$(jq -r '.settings.encrypt_passphrase_file' "$CONFIG_FILE")
     local compression_format=$(jq -r '.settings.compression_format // "tar.gz"' "$CONFIG_FILE")
+    local encryption
+    encryption=$(get_encryption) || return 1
 
     mkdir -p "$backup_dir"
 
@@ -1101,7 +1354,28 @@ encrypt_staging() {
     esac
 
     ENCRYPTED_FILE=""
-    local encrypted_file="$backup_dir/hedgii_backup_${DATE}.${archive_extension}.gpg"
+    local encrypted_file="$backup_dir/hedgii_backup_${DATE}.${archive_extension}.${encryption}"
+    local output_file="$encrypted_file"
+    if [[ "$encryption" == "age" ]]; then
+        # Never replace an existing archive (two runs within the same second)
+        if [[ -e "$encrypted_file" ]]; then
+            hedgii_log "ERROR" "$encrypted_file already exists" >&2
+            return 1
+        fi
+        # Until validate_age_archive renames it, the archive is not a backup
+        output_file="$encrypted_file.partial"
+        AGE_PARTIAL="$output_file"
+        # Loaded at the start of the run. Without them (settings changed since), the archive would
+        # only be readable with the control key, about to be destroyed.
+        if [[ ${#AGE_RECIPIENTS[@]} -eq 0 ]]; then
+            hedgii_log "ERROR" "Encryption failed: no public key loaded (settings.encryption changed during the run?)" >&2
+            return 1
+        fi
+        if ! age_new_control_key; then
+            hedgii_log "ERROR" "Encryption failed: age-keygen could not create the control key" >&2
+            return 1
+        fi
+    fi
 
     hedgii_log "INFO" "Curling up into a protective ball... 🦔" >&2
     hedgii_log "INFO" "Output file: $(basename "$encrypted_file")" >&2
@@ -1129,9 +1403,7 @@ encrypt_staging() {
             (cd "$staging_dir" && tr '\0' '\n' < "$file_list" | zip - -@ 2>>"$archiver_err")
           else
             (cd "$staging_dir" && zip -q -r - . 2>>"$archiver_err")
-          fi | gpg --symmetric --cipher-algo AES256 --batch --yes \
-                --passphrase-file "$passphrase_file" \
-                --output "$encrypted_file" 2>>"$LOG_FILE"
+          fi | encrypt_stream "$encryption" "$output_file" "$passphrase_file" 2>>"$LOG_FILE"
           status=("${PIPESTATUS[@]}"); } || true
     else
         archiver="tar"
@@ -1143,13 +1415,11 @@ encrypt_staging() {
                 -T "$file_list" 2>>"$archiver_err"
           else
             tar -czf - -C "$staging_dir" . 2>>"$archiver_err"
-          fi | gpg --symmetric --cipher-algo AES256 --batch --yes \
-                --passphrase-file "$passphrase_file" \
-                --output "$encrypted_file" 2>>"$LOG_FILE"
+          fi | encrypt_stream "$encryption" "$output_file" "$passphrase_file" 2>>"$LOG_FILE"
           status=("${PIPESTATUS[@]}"); } || true
     fi
 
-    local archive_rc="${status[0]:-1}" gpg_rc="${status[1]:-1}" skipped
+    local archive_rc="${status[0]:-1}" encrypt_rc="${status[1]:-1}" skipped
     skipped=$(grep -cE 'Cannot (stat|open|read)|File removed before we read it|name not matched|could not open for reading' \
         "$archiver_err" || true)
     grep -v '^ *adding: ' "$archiver_err" >> "$LOG_FILE" || true
@@ -1167,17 +1437,27 @@ encrypt_staging() {
         hedgii_log "WARN" "Some files changed while they were archived (tar exit code 1), see log" >&2
         archive_rc=0
     fi
-    # gpg first: when gpg dies, the archiver fails too on the broken pipe. The reverse doesn't
-    # happen (gpg just sees the end of a truncated stream), so a failed archiver means its own error.
-    if [[ "$gpg_rc" -ne 0 ]]; then
-        hedgii_log "ERROR" "Encryption failed (gpg exit code $gpg_rc), see log for details" >&2
-        rm -f "$encrypted_file"
+    # gpg/age first: when it dies, the archiver fails too on the broken pipe. The reverse doesn't
+    # happen (it just sees the end of a truncated stream), so a failed archiver means its own error.
+    if [[ "$encrypt_rc" -ne 0 ]]; then
+        hedgii_log "ERROR" "Encryption failed ($encryption exit code $encrypt_rc), see log for details" >&2
+        rm -f "$output_file"
         return 1
     fi
     if [[ "$archive_rc" -ne 0 ]]; then
         hedgii_log "ERROR" "Archive creation failed ($archiver exit code $archive_rc), see log for details" >&2
-        rm -f "$encrypted_file"
+        rm -f "$output_file"
         return 1
+    fi
+
+    if [[ "$encryption" == "age" ]]; then
+        if ! validate_age_archive "$output_file" "$encrypted_file"; then
+            rm -f "$output_file"
+            return 1
+        fi
+        hedgii_log "INFO" "Encryption successful: $encrypted_file" >&2
+        ENCRYPTED_FILE="$encrypted_file"
+        return 0
     fi
 
     # Full decryption to /dev/null: checks the MDC over the whole file and proves the passphrase works
@@ -1210,11 +1490,11 @@ mark_uploaded() {
     touch "$1$UPLOADED_SUFFIX"
 }
 
-# List archives in backup_dir, newest first
+# List archives in backup_dir, newest first, .gpg and .age together
 list_archives() {
     local backup_dir="$1"
     [[ -d "$backup_dir" ]] || return 0
-    find "$backup_dir" -maxdepth 1 -type f -name 'hedgii_backup_*.gpg' -printf '%T@ %p\n' \
+    find "$backup_dir" -maxdepth 1 -type f \( -name 'hedgii_backup_*.gpg' -o -name 'hedgii_backup_*.age' \) -printf '%T@ %p\n' \
         | sort -rn | cut -d' ' -f2-
 }
 
@@ -1247,6 +1527,16 @@ reconcile_uploaded_markers() {
             hedgii_log "INFO" "Found on remote, marked as uploaded: $(basename "$f")"
         fi
     done
+}
+
+# age mode: the .gpg archives left are the only ones that restore if the new private key turns out
+# to be wrong or lost. Say it before retention removes them.
+warn_gpg_leftovers() {
+    [[ "$(get_encryption 2>/dev/null)" == "age" ]] || return 0
+    local count
+    count=$(list_archives "$(get_backup_dir)" | grep -c '\.gpg$' || true)
+    [[ "$count" -gt 0 ]] || return 0
+    hedgii_log "WARN" "$count .gpg archive(s) left from the gpg mode: retention will delete them like the others. Restore an .age archive with your private key first (or raise retention.local_keep_days), and keep the old passphrase offline until the last one is gone"
 }
 
 # Apply local retention policy. $1 = "dry-run" to only list.
@@ -1480,6 +1770,13 @@ hedgii_curl_run() {
 
     acquire_lock
     check_dependencies
+    if [[ "$(get_encryption)" == "age" ]]; then
+        load_age_recipients || exit $EXIT_CONFIG_ERROR
+        hedgii_log "INFO" "🔐 age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
+        # Left by a run that was killed: never valid archives (the lock is held, nobody is writing them)
+        find "$(get_backup_dir)" -maxdepth 1 -type f -name 'hedgii_backup_*.age.partial' -delete 2>/dev/null || true
+        warn_gpg_leftovers
+    fi
 
     local staging_dir
     staging_dir=$(cleanup_staging) || exit $EXIT_CONFIG_ERROR
@@ -1544,9 +1841,80 @@ verify_require_space() {
         return 0
     fi
     [[ "$source" == "remote" ]] && need=$((need + archive_bytes))
-    [[ "$archive_name" == *.zip.gpg ]] && need=$((need + archive_bytes))
+    [[ "$archive_name" == *.zip.gpg || "$archive_name" == *.zip.age ]] && need=$((need + archive_bytes))
     [[ "$need" -gt 0 ]] || return 0
     require_free_space "verify" "$work_dir" "$need" >&2
+}
+
+# Names embed the timestamp, so the last one in lexical order is the newest (.gpg or .age)
+newest_remote_archive() {
+    local remote name
+    remote=$(get_rclone_remote)
+    name=$(hedgii_rclone lsf "$remote" --files-only --include 'hedgii_backup_*.{gpg,age}' 2>>"$LOG_FILE" | sort | tail -n1) || name=""
+    [[ -n "$name" ]] || { hedgii_log "ERROR" "No archive found on $remote" >&2; return 1; }
+    echo "$name"
+}
+
+# age archive, no private key at hand: compare it with the checksum recorded when it was created and
+# fully decrypted. A remote archive is read as a stream, nothing is written to disk.
+verify_age_checksum() {
+    local source="$1" name="$2" expected actual
+    expected=$(recorded_checksum "$name")
+    if [[ -z "$expected" ]]; then
+        hedgii_log "ERROR" "No checksum recorded here for $name: not created by this machine, or $(checksums_file) was lost"
+        hedgii_log "INFO" "Check it from a trusted machine: hedgii verify --identity PRIVATE_KEY_FILE --archive $name"
+        return 1
+    fi
+    hedgii_log "INFO" "🔎 Comparing $name ($source) with its recorded checksum..."
+    if [[ "$source" == "remote" ]]; then
+        local remote; remote=$(get_rclone_remote)
+        # pipefail: a read error is not mistaken for a short file
+        actual=$(hedgii_rclone cat "${remote%/}/$name" 2>>"$LOG_FILE" | file_sha256) || actual=""
+    else
+        actual=$(file_sha256 "$(get_backup_dir)/$name" 2>>"$LOG_FILE") || actual=""
+    fi
+    if [[ -z "$actual" ]]; then
+        hedgii_log "ERROR" "Cannot read $name entirely ($source)"
+        return 1
+    fi
+    if [[ "$actual" != "$expected" ]]; then
+        hedgii_log "ERROR" "Checksum mismatch: $name ($source) is truncated or altered (expected $expected, got $actual)"
+        return 1
+    fi
+    hedgii_log "INFO" "✅ Archive intact: same checksum as when it was created and fully decrypted"
+    hedgii_log "INFO" "Not decrypted now (no private key here): from time to time, run hedgii verify --identity from a trusted machine"
+}
+
+# Load a private key file for verify --identity into AGE_IDENTITY. A key protected by a passphrase
+# is unlocked once, in memory (age asks for the passphrase on the terminal).
+load_age_identity() {
+    local file="$1" rc=0 xtrace=""
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        hedgii_log "ERROR" "Private key file not found or unreadable: $file"
+        return 1
+    fi
+    [[ $- == *x* ]] && xtrace=1
+    set +x
+    if head -n1 "$file" | LC_ALL=C grep -qaE '^(age-encryption\.org/|-----BEGIN AGE ENCRYPTED FILE-----)'; then
+        AGE_IDENTITY=$(age -d -- "$file") || rc=1
+    else
+        AGE_IDENTITY=$(cat "$file") || rc=1
+    fi
+    [[ -n "$AGE_IDENTITY" ]] || rc=1
+    [[ -z "$xtrace" ]] || set -x
+    [[ $rc -eq 0 ]] || hedgii_log "ERROR" "Cannot read the private key in $file"
+    return $rc
+}
+
+# Decrypt an archive on stdout, whatever its type
+decrypt_archive() {
+    local archive="$1" passphrase_file
+    if [[ "$archive" == *.age ]]; then
+        age_decrypt "$archive"
+    else
+        passphrase_file=$(jq -r '.settings.encrypt_passphrase_file' "$CONFIG_FILE")
+        gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive"
+    fi
 }
 
 # Download (remote) or pick (local) the archive to check. Prints its path on stdout.
@@ -1560,9 +1928,7 @@ verify_fetch_archive() {
         local remote
         remote=$(get_rclone_remote)
         if [[ -z "$name" ]]; then
-            # Names embed the timestamp, so the last one in lexical order is the newest
-            name=$(hedgii_rclone lsf "$remote" --files-only --include 'hedgii_backup_*.gpg' 2>>"$LOG_FILE" | sort | tail -n1) || name=""
-            [[ -n "$name" ]] || { hedgii_log "ERROR" "No archive found on $remote" >&2; return 1; }
+            name=$(newest_remote_archive) || return 1
         fi
         local bytes
         bytes=$(hedgii_rclone lsf --format s "${remote%/}/$name" 2>>"$LOG_FILE" | head -n1) || bytes=""
@@ -1590,17 +1956,23 @@ verify_fetch_archive() {
 # Decrypt, test the archive and compare its content with the embedded report
 verify_archive() {
     local archive="$1" work_dir="$2"
-    local passphrase_file listing expected actual report_file="$work_dir/report.txt"
-    passphrase_file=$(jq -r '.settings.encrypt_passphrase_file' "$CONFIG_FILE")
+    local listing expected actual report_file="$work_dir/report.txt" tool="gpg" secret="passphrase"
+    if [[ "$archive" == *.age ]]; then
+        tool="age"
+        secret="private key"
+    fi
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        hedgii_log "ERROR" "$tool is required to decrypt $(basename "$archive")"
+        return 1
+    fi
 
     hedgii_log "INFO" "🔓 Decrypting and checking $(basename "$archive")..."
     case "$archive" in
-        *.zip.gpg)
+        *.zip.gpg|*.zip.age)
             command -v unzip >/dev/null 2>&1 || { hedgii_log "ERROR" "unzip is required to verify ZIP backups"; return 1; }
             # unzip needs a seekable file: the decrypted copy is written (space checked beforehand)
-            if ! gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive" \
-                > "$work_dir/archive" 2>>"$LOG_FILE"; then
-                hedgii_log "ERROR" "Decryption failed (wrong passphrase, truncated or corrupted archive)"
+            if ! decrypt_archive "$archive" > "$work_dir/archive" 2>>"$LOG_FILE"; then
+                hedgii_log "ERROR" "Decryption failed (wrong $secret, truncated or corrupted archive)"
                 return 1
             fi
             if ! unzip -tq "$work_dir/archive" >>"$LOG_FILE" 2>&1; then
@@ -1611,16 +1983,16 @@ verify_archive() {
             unzip -p "$work_dir/archive" hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             rm -f "$work_dir/archive"
             ;;
-        *.tar.gz.gpg)
+        *.tar.gz.gpg|*.tar.gz.age)
             # Streamed: no decrypted copy on disk. Two passes (listing, then the report) cost a
-            # second decryption but never more disk than the .gpg itself.
+            # second decryption but never more disk than the encrypted archive itself.
             local -a status=()
-            { gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive" 2>>"$LOG_FILE" \
+            { decrypt_archive "$archive" 2>>"$LOG_FILE" \
                 | tar -tvzf - > "$work_dir/listing" 2>>"$LOG_FILE"
               status=("${PIPESTATUS[@]}"); } || true
-            # gpg first: a failed decryption also breaks tar's input
+            # Decryption first: when it fails, tar's input is broken too
             if [[ "${status[0]:-1}" -ne 0 ]]; then
-                hedgii_log "ERROR" "Decryption failed (gpg exit code ${status[0]:-?}: wrong passphrase, truncated or corrupted archive)"
+                hedgii_log "ERROR" "Decryption failed ($tool exit code ${status[0]:-?}: wrong $secret, truncated or corrupted archive)"
                 return 1
             fi
             if [[ "${status[1]:-1}" -ne 0 ]]; then
@@ -1630,7 +2002,7 @@ verify_archive() {
             # Regular files and hard links: in direct mode tar stores the second name of a
             # hard-linked file (Maildir messages in two folders...) as an "h" entry
             listing=$(grep '^[-h]' "$work_dir/listing" || true)
-            gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive" 2>>"$LOG_FILE" \
+            decrypt_archive "$archive" 2>>"$LOG_FILE" \
                 | tar -xzf - -O ./hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             ;;
         *)
@@ -1660,19 +2032,29 @@ verify_archive() {
 }
 
 hedgii_verify() {
-    local source="remote" name=""
+    local source="remote" name="" identity=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --remote) source="remote"; shift ;;
             --local) source="local"; shift ;;
             --archive) name="${2:-}"; shift 2 || true ;;
             --archive=*) name="${1#*=}"; shift ;;
-            *) hedgii_log "ERROR" "Usage: hedgii verify [--remote|--local] [--archive <name>]"; exit $EXIT_CONFIG_ERROR ;;
+            --identity|--identity=*)
+                if [[ "$1" == *=* ]]; then identity="${1#*=}"; shift; else identity="${2:-}"; shift 2 || shift; fi
+                [[ -n "$identity" ]] || { hedgii_log "ERROR" "--identity needs a private key file"; exit $EXIT_CONFIG_ERROR; } ;;
+            *) hedgii_log "ERROR" "Usage: hedgii verify [--remote|--local] [--archive <name>] [--identity <private key file>]"; exit $EXIT_CONFIG_ERROR ;;
         esac
     done
 
     acquire_lock
-    check_dependencies
+    check_dependencies verify
+    if [[ -n "$identity" ]]; then
+        require_age age || exit $EXIT_CONFIG_ERROR
+        load_age_identity "$identity" || exit $EXIT_CONFIG_ERROR
+        if [[ -s "$(checksums_file)" ]]; then
+            hedgii_log "WARN" "This machine creates age backups: its private key should not be here. Run verify --identity from a trusted machine, and remove $identity"
+        fi
+    fi
     if [[ "$source" == "remote" && "$(get_sync_method 2>/dev/null)" != "rclone" ]]; then
         hedgii_log "WARN" "Remote verify needs rclone (the OneDrive client is upload-only), checking the local archive instead"
         source="local"
@@ -1686,9 +2068,24 @@ hedgii_verify() {
     STAGING_DIR="$work_dir"
 
     hedgii_log "KAWAII" "🔍 Verifying the latest $source backup..."
-    local archive="" rc=0 fetch_rc=0
-    archive=$(verify_fetch_archive "$source" "$name" "$work_dir") || fetch_rc=$?
-    if [[ $fetch_rc -eq 2 ]]; then
+    local archive="" rc=0 fetch_rc=0 checksum_only=""
+    if [[ -z "$name" ]]; then
+        if [[ "$source" == "remote" ]]; then
+            name=$(newest_remote_archive) || fetch_rc=$?
+        else
+            name=$(list_archives "$(get_backup_dir)" | head -n1) || true
+            name="${name##*/}"
+        fi
+    fi
+    if [[ $fetch_rc -eq 0 && "$name" == *.age && -z "$identity" ]]; then
+        checksum_only=1
+        archive="$name"
+    elif [[ $fetch_rc -eq 0 ]]; then
+        archive=$(verify_fetch_archive "$source" "$name" "$work_dir") || fetch_rc=$?
+    fi
+    if [[ -n "$checksum_only" ]]; then
+        verify_age_checksum "$source" "$name" || rc=$EXIT_VERIFY_FAILED
+    elif [[ $fetch_rc -eq 2 ]]; then
         rc=$EXIT_NO_SPACE
         archive=""
     elif [[ $fetch_rc -ne 0 ]]; then
@@ -1699,15 +2096,79 @@ hedgii_verify() {
     fi
 
     local level="success" icon="✅" result="restorable"
+    [[ -z "$checksum_only" ]] || result="intact (same checksum as when it was created, not decrypted)"
     if [[ $rc -eq $EXIT_NO_SPACE ]]; then
         level="failure"; icon="❌"; result="not checked: not enough free disk space"
     elif [[ $rc -ne 0 ]]; then
         level="failure"; icon="❌"; result="NOT restorable"
+        [[ -z "$checksum_only" ]] || result="NOT verified: altered, unreadable or unknown archive (see the log)"
     fi
     hedgii_log "INFO" "SUMMARY verify=$level source=$source archive=$(basename "${archive:-none}")"
     if notif_enabled_for "$level"; then
         NOTIF_SENT=()
         notif_send "$icon Hedgii verify on $(hostname): $(basename "${archive:-no archive}") ($source) is $result" || true
+    fi
+    return $rc
+}
+
+# Pids of all the descendants of a process
+descendants() {
+    local stat line fields
+    local -A children=()
+    for stat in /proc/[0-9]*/stat; do
+        { read -r line < "$stat"; } 2>/dev/null || continue
+        read -ra fields <<<"${line##*) }"    # after "pid (name) ": state, ppid...
+        stat="${stat#/proc/}"
+        children[${fields[1]}]+=" ${stat%/stat}"
+    done
+    local -a queue=("$1")
+    local pid
+    while [[ ${#queue[@]} -gt 0 ]]; do
+        # Unquoted on purpose: a list of pids
+        read -ra fields <<<"${children[${queue[0]}]:-}"
+        queue=("${queue[@]:1}" ${fields[@]+"${fields[@]}"})
+        for pid in ${fields[@]+"${fields[@]}"}; do echo "$pid"; done
+    done
+}
+
+# Run the backup in a child process that a signal really stops (age mode). Killing only the main
+# process would otherwise let the child encrypt, upload and prune on its own, with its key in
+# memory. Bash runs traps between commands: tar, age... are stopped too, for the child to see it.
+# As a background process, the child reads stdin from /dev/null, like under cron.
+STOP_CODE=""
+run_interruptible() {
+    local child rc=1 pid
+    local -a pids
+    STOP_CODE=""
+    trap 'STOP_CODE=130' INT
+    trap 'STOP_CODE=143' TERM
+    trap 'STOP_CODE=129' HUP
+    (
+        INTERRUPTIBLE=1
+        trap 'trap "" INT TERM HUP; exit 130' INT
+        trap 'trap "" INT TERM HUP; exit 143' TERM
+        trap 'trap "" INT TERM HUP; exit 129' HUP
+        set -e
+        hedgii_curl_run
+    ) &
+    child=$!
+    while :; do
+        if [[ -n "$STOP_CODE" ]]; then
+            read -r -d '' -a pids < <(descendants "$child") || true
+            for pid in "$child" ${pids[@]+"${pids[@]}"}; do
+                kill -TERM "$pid" 2>/dev/null || true
+            done
+            sleep 0.5 || true
+        else
+            wait "$child"    # also returns when a signal arrives
+            rc=$?
+        fi
+        kill -0 "$child" 2>/dev/null || break
+    done
+    trap - INT TERM HUP
+    if [[ -n "$STOP_CODE" ]]; then
+        hedgii_log "ERROR" "Backup interrupted by a signal (exit code $STOP_CODE)"
+        rc=$STOP_CODE
     fi
     return $rc
 }
@@ -1722,13 +2183,17 @@ hedgii_curl() {
     # so a failing command in the backup would no longer stop it
     local rc
     set +e
-    ( set -e; hedgii_curl_run )
+    if [[ "$(get_encryption 2>/dev/null)" == "age" ]]; then
+        run_interruptible
+    else
+        ( set -e; hedgii_curl_run )
+    fi
     rc=$?
     set -e
 
     local backup_dir archive dest
     backup_dir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$CONFIG_FILE" 2>/dev/null || echo "")
-    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}".*.gpg 2>/dev/null | head -n1 || true)
+    archive=$(ls -1 "$backup_dir"/hedgii_backup_"${DATE}".*.{gpg,age} 2>/dev/null | head -n1 || true)
     dest=$(jq -r '.settings.rclone_remote // .settings.onedrive_backup_dir // empty' "$CONFIG_FILE" 2>/dev/null || true)
 
     if [[ $rc -ne 0 ]]; then
@@ -1901,6 +2366,14 @@ show_compression_info() {
 
 # Change GPG passphrase
 hedgii_change_passphrase() {
+    local encryption
+    encryption=$(get_encryption) || exit $EXIT_CONFIG_ERROR
+    if [[ "$encryption" == "age" ]]; then
+        hedgii_log "ERROR" "No passphrase to change: this machine encrypts with age public keys"
+        hedgii_log "INFO" "To change keys, generate a new pair on a trusted machine and replace the public key in $(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_FILE"). Old archives still need the old private key"
+        exit $EXIT_CONFIG_ERROR
+    fi
+
     hedgii_log "KAWAII" "🔐 Changing your GPG passphrase! Let's make it even more secure! ✨"
 
     local passphrase_file=$(jq -r '.settings.encrypt_passphrase_file // "/etc/hedgii/gpg_passphrase"' "$CONFIG_FILE")
@@ -2027,6 +2500,20 @@ cmd_test_commands() {
     hedgii_log "INFO" "Check results in: $staging_dir"
 }
 
+# Everything a backup needs from the encryption settings. The gpg mode has nothing to add here.
+validate_encryption() {
+    local encryption
+    encryption=$(get_encryption) || return 1
+    [[ "$encryption" == "age" ]] || return 0
+    require_age age age-keygen || return 1
+    load_age_recipients || return 1
+    hedgii_log "INFO" "🔐 age encryption for ${#AGE_RECIPIENTS[@]} public key(s), id: $(age_recipient_ids)"
+    if [[ ${#AGE_RECIPIENTS[@]} -eq 1 ]]; then
+        hedgii_log "WARN" "Only one public key: if its private key is lost, every backup is lost. Add the public key of a spare pair"
+    fi
+    warn_gpg_leftovers
+}
+
 cmd_validate_config() {
     hedgii_log "INFO" "🔍 Validating configuration..."
     if jq empty "$CONFIG_FILE" 2>/dev/null; then
@@ -2045,6 +2532,7 @@ cmd_validate_config() {
                 echo "   • $(jq -r ".backup_sources[$idx].source" "$CONFIG_FILE"): $src_excl"
             fi
         done
+        validate_encryption || return 1
     else
         hedgii_log "ERROR" "✗ Configuration JSON is invalid"
         return 1
@@ -2141,13 +2629,14 @@ case "${1:-curl}" in
         echo "  curl              - Backup your data with enhanced sync (default)"
         echo "  peek              - Check backup status"
         echo "  prune [--dry-run] - Apply retention policy to local/remote backups"
-        echo "  verify [--remote|--local] [--archive NAME]"
+        echo "  verify [--remote|--local] [--archive NAME] [--identity PRIVATE_KEY_FILE]"
         echo "                    - Download, decrypt and test the latest backup"
+        echo "                      (age: without the private key, compare checksums only)"
         echo "  guard             - View protection status"
         echo "  test-commands     - Test custom commands without full backup"
         echo "  validate-config   - Validate configuration file"
         echo "  edit-config       - Edit configuration with nano"
-        echo "  change-passphrase - Change GPG encryption passphrase"
+        echo "  change-passphrase - Change GPG encryption passphrase (gpg mode)"
         echo "  compression-info  - Show current compression format information"
         echo "  version           - Show the Hedgii version"
         echo "  test-notify       - Send a test message on each configured notification channel"

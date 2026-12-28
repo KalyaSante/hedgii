@@ -122,7 +122,9 @@
   "settings": {
     "staging_dir": "/tmp/hedgii_staging",
     "backup_dir": "/var/backups/hedgii",
+    "encryption": "gpg",
     "encrypt_passphrase_file": "/etc/hedgii/gpg_passphrase",
+    "age_recipients_file": "/etc/hedgii/recipients.txt",
     "compression_format": "zip",
     "staging_mode": "copy",
     "min_free_space_ratio": 1.2,
