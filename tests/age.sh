@@ -846,9 +846,10 @@ check_incomplete() { # <age|gpg>
     complete "direct, file vanished during the listing"
     check "$enc, direct, file vanished during the listing: the source is in the archive" grep -q '1/1 file sources successful' "$TMP/run.out"
 
-    # A command writes in the directory where a source goes: in direct mode this source can't be placed
+    # A command writes in the directory where a source goes: in direct mode this source goes elsewhere
     prepare '.settings.staging_mode = "direct" | .custom_commands[0].output_file = "data/extra.txt"'
-    incomplete "direct, destination already taken" "$SRC"
+    complete "direct, destination already taken"
+    check "$enc, direct, destination already taken: saved elsewhere, and said" grep -q "\[ERROR\].*$SRC is saved in 'hedgii_relocated/" "$HEDGII_LOG_FILE"
     prepare '.settings.staging_mode = "copy" | .custom_commands[0].output_file = "data/extra.txt"'
     complete "copy, command and source in the same directory"
 

@@ -1083,6 +1083,32 @@ stage_direct_source() {
     rm -f "$items"
 }
 
+# Where a source or a command output goes in staging, into SAFE_DESTINATION. Not always where the
+# configuration says:
+# - through a symbolic link (web/uploads, when the source of "web" holds a link "uploads") or "..", the
+#   data would be missing from the archive, and written into the live files;
+# - in direct mode, a source can't be linked where something already is.
+# The data is then saved in another folder of the archive, and it is said loudly.
+SAFE_DESTINATION=""
+RELOCATED=()
+choose_destination() { # <staging dir> <destination> <other place> <what> [non-empty: must not exist yet]
+    local staging_dir="$1" destination="$2" what="$4" must_be_free="${5:-}" root target reason=""
+    SAFE_DESTINATION="$destination"
+    root=$(realpath -m "$staging_dir")
+    target=$(realpath -m -s "$root/$destination")    # -s: ".." applied, links not followed
+    if [[ "$target" != "$root" && "$target" != "$root/"* ]]; then
+        reason="is outside of the backup"
+    elif [[ "$(realpath -m "$root/$destination")" != "$target" ]]; then
+        reason="goes through a symbolic link of another source"
+    elif [[ -n "$must_be_free" && -e "$target" ]]; then
+        reason="is already used by a command or another source (direct mode)"
+    fi
+    [[ -n "$reason" ]] || return 0
+    SAFE_DESTINATION="hedgii_relocated/$3"
+    RELOCATED+=("$what: in $SAFE_DESTINATION instead of $destination")
+    hedgii_log "ERROR" "Destination '$destination' $reason: $what is saved in '$SAFE_DESTINATION'. Give it a destination of its own"
+}
+
 # Copy resource intelligently
 copy_resource() {
     local source="$1"
@@ -1090,9 +1116,6 @@ copy_resource() {
     local description="$3"
     local staging_dir="$4"
     local source_index="${5:-}"
-
-    local dest_full="$staging_dir/$dest_relative"
-    local dest_dir=$(dirname "$dest_full")
 
     hedgii_log "INFO" "Processing: $description"
     hedgii_log "INFO" "  Source: $source → $dest_relative"
@@ -1102,7 +1125,12 @@ copy_resource() {
         return 1
     fi
 
-    mkdir -p "$dest_dir"
+    local linked=""
+    [[ -d "$source" && "$(get_staging_mode)" == "direct" ]] && linked=1
+    choose_destination "$staging_dir" "$dest_relative" "source_$source_index/$(basename "$source")" "$source" "$linked"
+    dest_relative="$SAFE_DESTINATION"
+    local dest_full="$staging_dir/$dest_relative"
+    mkdir -p "$(dirname "$dest_full")"
 
     if [[ -d "$source" && "$(get_staging_mode)" == "direct" ]]; then
         stage_direct_source "$source" "$dest_relative" "$staging_dir" "$source_index"
@@ -1236,6 +1264,8 @@ execute_custom_commands() {
         hedgii_log "INFO" "🔧 Executing: $description"
         hedgii_log "INFO" "  Command: $command"
         hedgii_log "INFO" "  Output: $output_file"
+        choose_destination "$staging_dir" "$output_file" "command_$i/$(basename "$output_file")" "$description"
+        output_file="$SAFE_DESTINATION"
 
         # Create output directory in staging
         local output_path="$staging_dir/$(dirname "$output_file")"
@@ -1326,6 +1356,10 @@ generate_backup_report() {
     if [[ ${#AGE_RECIPIENTS[@]} -gt 0 ]]; then
         encryption_section=$'\n🔐 ENCRYPTION:\n'"age (post-quantum), public key id: $(age_recipient_ids)"$'\n'
     fi
+    local relocated_section=""
+    if [[ ${#RELOCATED[@]} -gt 0 ]]; then
+        relocated_section=$'\n📦 SAVED ELSEWHERE THAN CONFIGURED (see the ERROR lines of the log):\n'"$(printf -- '- %s\n' "${RELOCATED[@]}")"$'\n'
+    fi
 
     hedgii_log "INFO" "Generating kawaii backup report..."
 
@@ -1344,7 +1378,7 @@ Total size: $(human_size $(( $(du -sb "$staging_dir" | cut -f1) + DIRECT_BYTES )
 
 📁 BACKUP CONTENTS:
 $(find "$staging_dir" -type f -print0 | head -z -n 20 | xargs -0 -r -n1 ls -lh)
-
+${relocated_section}
 🔧 CUSTOM COMMANDS EXECUTED:
 $(jq -r '.custom_commands[]? | "- " + .description + " → " + .output_file' "$CONFIG_FILE" 2>/dev/null || echo "No custom commands")
 
