@@ -3,7 +3,7 @@
 # 🦔 Hedgii Key Recovery - Recover your encryption key
 # Usage: ./recover_key.sh
 
-CONFIG_FILE="/etc/hedgii/hedgii_config.json"
+CONFIG_FILE="${HEDGII_CONFIG_FILE:-/etc/hedgii/hedgii_config.json}"
 
 # Colors
 GREEN='\033[1;32m'
@@ -27,6 +27,20 @@ hedgii_log "INFO" "This will help you recover your encryption key information"
 if [[ ! -f "$CONFIG_FILE" ]]; then
     hedgii_log "ERROR" "Config file not found: $CONFIG_FILE"
     exit 1
+fi
+
+# age mode: by design, this machine can't give the key back
+if [[ "$(jq -r '.settings.encryption // "gpg"' "$CONFIG_FILE" 2>/dev/null)" == "age" ]]; then
+    RECIPIENTS_FILE=$(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_FILE")
+    hedgii_log "INFO" "Backups are encrypted with age public keys: $RECIPIENTS_FILE"
+    hedgii_log "WARN" "The private key is not on this server and can't be recovered from it. Look where you stored it when you generated it (password manager, offline copy, paper)"
+    hedgii_log "INFO" "To check that a private key is the right one: age-keygen -y PRIVATE_KEY_FILE prints its public key, compare it with the lines of $RECIPIENTS_FILE"
+    hedgii_log "INFO" "Private key lost for good: existing .age archives can't be read by anyone. Generate a new pair on a trusted machine, replace the public key here, and run a backup now"
+    PASSPHRASE_FILE=$(jq -r '.settings.encrypt_passphrase_file // empty' "$CONFIG_FILE" 2>/dev/null)
+    if [[ -n "$PASSPHRASE_FILE" && -f "$PASSPHRASE_FILE" ]]; then
+        hedgii_log "INFO" "The passphrase of the older .gpg archives is still here: $PASSPHRASE_FILE"
+    fi
+    exit 0
 fi
 
 # Get passphrase file location

@@ -17,6 +17,8 @@ hedgii_config.json
 # === BACKUP FILES ===
 # Encrypted backup files
 *.gpg
+*.age
+*.age.partial
 backup_*.tar.gz
 hedgii_backup_*
 

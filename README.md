@@ -106,7 +106,7 @@ If a token expires (`invalid_grant`, `token expired`, `401`), Hedgii prints:
 Hedgii isn't just another backup script - it's your kawaii guardian that protects your data with the determination of a protective hedgehog! 🦔
 
 ### 🎯 **Core Features**
-- **🔐 Military-grade encryption** with GPG AES-256
+- **🔐 Military-grade encryption** with GPG AES-256, or post-quantum public keys with [age](#-age-mode-post-quantum-public-keys) (no decryption key on the server)
 - **📁 Intelligent file detection** - automatically handles files and directories
 - **🔧 Custom command execution** - database dumps, system exports, and more
 - **☁️ Cloud-ready** with rclone integration (OneDrive, Google Drive, Dropbox, S3)
@@ -133,7 +133,7 @@ Hedgii isn't just another backup script - it's your kawaii guardian that protect
 ```bash
 git clone https://github.com/KalyaSante/hedgii.git
 cd hedgii
-sudo ./install.sh   # dependencies, config, GPG passphrase, cron (backup + weekly verify)
+sudo ./install.sh   # dependencies, config, encryption (gpg or age), cron (backup + weekly verify)
 ```
 
 `install.sh` copies files from the checkout, so it can't be piped from `curl`.
@@ -153,7 +153,7 @@ sudo mkdir -p /etc/hedgii
 # Copy example configuration
 sudo cp config/hedgii_config.json.example /etc/hedgii/hedgii_config.json
 
-# Set up GPG passphrase
+# Set up GPG passphrase (or public keys: see "age Mode")
 echo "your_super_secret_passphrase" | sudo tee /etc/hedgii/gpg_passphrase
 sudo chmod 600 /etc/hedgii/gpg_passphrase
 
@@ -180,12 +180,13 @@ sudo ./hedgii.sh curl
 | --- | --- |
 | 0 | Backup created and uploaded |
 | 1 | Configuration error or missing dependency |
-| 2 | Collection failure (source or blocking custom_command) |
-| 3 | Compression or encryption failure |
+| 2 | Collection failure (blocking custom_command: `continue_on_error: false`) |
+| 3 | Compression or encryption failure, or (age mode) the new archive did not pass its control: nothing is kept, sent or pruned |
 | 4 | Upload failure (archive kept locally) |
 | 5 | Another run already in progress (`flock` on `/var/lock/hedgii.lock`, override with `HEDGII_LOCK_FILE`) |
-| 6 | `hedgii verify`: the archive could not be downloaded, decrypted or checked |
+| 6 | `hedgii verify`: the archive could not be downloaded, decrypted or checked, or its checksum differs |
 | 7 | Not enough free space (see `min_free_space_ratio`): nothing was copied, or `verify` downloaded nothing |
+| 8 | Backup created and uploaded but **incomplete**: a source is missing, empty or not entirely readable, or a required command (database dump) failed. Retention is suspended. Also `hedgii prune` while it is suspended |
 
 ---
 
@@ -231,6 +232,7 @@ Define which files and directories to include in your backup:
 - `source` *(string, required)*: Absolute path to file or directory to backup
 - `destination` *(string, required)*: Relative path in backup archive (no leading slash). Give each source its own: a destination that goes through a symbolic link of another source (`web/uploads` when the site holds a link `uploads`) or leaves the archive (`../x`) can't be used, nor, in `direct` mode, one inside another source. The data is then saved in `hedgii_relocated/`, with an `[ERROR]` in the log and a note in the backup report
 - `description` *(string, required)*: Human-readable description for logs (kawaii emojis encouraged! ✨)
+- `allow_empty` *(boolean, optional)*: Set it to `true` for a directory that may normally hold no file. By default an empty source is taken for an unmounted disk, and suspends [retention](#-retention---backup-retention)
 
 **Notes:**
 - Directories are copied recursively with `rsync`
@@ -273,7 +275,7 @@ Execute commands to capture database dumps, system state, and more:
 - `timeout` *(integer, optional)*: Maximum execution time in seconds (default: 300)
 - `working_dir` *(string, optional)*: Directory to execute command in (default: "/tmp")
 - `continue_on_error` *(boolean, optional)*: Whether to continue backup if command fails (default: true). Older versions silently ignored an explicit `false`; it is now honored, so a failing blocking command (e.g. `mysqldump` on a server without MySQL) stops the backup with exit code 2
-- `require_output` *(boolean, optional)*: Fail the command if stdout is empty (default: true when `output_file` ends with `.sql`, `.dump` or `.archive`, otherwise false). Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
+- `require_output` *(boolean, optional)*: This output matters: the command fails if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and a failure makes the backup incomplete, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` ends with `.sql`, `.dump` or `.archive`. Other dumps and archives (`.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...) work the same way, except that an empty output makes the backup incomplete without failing the command. `false` turns all of this off. For an output that may be empty while failures still count, use `"allow_empty": true` instead. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
 - `stderr_file` *(string, optional)*: Relative path in the archive where the command's stderr is kept
 
 **Command Examples:**
@@ -313,7 +315,9 @@ Control Hedgii's behavior and sync options:
   "settings": {
     "staging_dir": "/tmp/hedgii_staging",
     "backup_dir": "/var/backups/hedgii",
+    "encryption": "gpg",
     "encrypt_passphrase_file": "/etc/hedgii/gpg_passphrase",
+    "age_recipients_file": "/etc/hedgii/recipients.txt",
     "compression_format": "zip",
     
     "sync_method": "auto",
@@ -337,12 +341,33 @@ Control Hedgii's behavior and sync options:
 }
 ```
 
+- **One remote folder per server** (`onedrive:hedgii-backups/my-server/`): `remote_keep_days` applies to every archive of the folder, whoever made
+  it. The installer sets it up for new installations. With several configurations on a server, one folder each.
+  **Update every server before using subfolders**: until version 2.0.3, `remote_keep_days` also deletes the old archives of the subfolders, so a server
+  left on the old version, with the parent folder as its remote, would delete the archives of the others.
+- **An incomplete backup deletes nothing.** It is still made and sent, but local and remote retention are suspended, `hedgii prune` included, and the run
+  ends with exit code 8, a failure ping and a warning message, because the older archives may be the only complete ones. A backup is incomplete when:
+  - a source is missing, could not be copied entirely, or holds unreadable files;
+  - a source directory holds no file at all, as the mount point of an unmounted disk does, or every file is excluded. If it's normal: `"allow_empty": true` on this source;
+  - a command whose output is required failed: dumps and archives by default, see `require_output`. Other commands with
+    `continue_on_error: true` don't count;
+  - there is nothing to back up: `backup_sources` and `custom_commands` are empty, or misspelled.
+
+  The report inside the archive says what it lacks, and `decrypt.sh` and `verify` repeat it (except files that turned out to be unreadable while
+  archiving: only the log of the backup has them).
+
+  Retention applies again after a complete backup (or once with `hedgii prune --force`). Remove obsolete sources and dumps from the configuration, or it
+  stays suspended; if their data only exists in old archives, copy one elsewhere first. `hedgii validate-config` lists missing and empty sources.
+  A mount point with a few files left in it, or a disk mounted inside a source (`/srv/data` with the source `/srv`), is not detected: give each disk
+  its own source.
+  Configurations that share a `backup_dir` share this suspension.
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
 - `remote_keep_days` (`0` = disabled): with rclone, runs `rclone delete <remote> --min-age <N>d --include '/hedgii_backup_*'` (this folder only, not its subfolders). Not supported with the OneDrive client (a warning is logged).
 - The copy placed in the OneDrive sync folder is always removed after each run.
-- `hedgii prune [--dry-run]` applies the policy on demand; `hedgii peek` shows archive count and disk usage.
+- `.gpg` and `.age` archives are counted together, newest first.
+- `hedgii prune [--dry-run|--force]` applies the policy on demand; `hedgii peek` shows archive count and disk usage.
 
 #### **🗂️ Backup & Storage Settings**
 
@@ -365,7 +390,17 @@ Control Hedgii's behavior and sync options:
   - Directory is created if it doesn't exist
   - Should have sufficient space for temporary encrypted files
 
-- `encrypt_passphrase_file` *(string, required)*: Path to GPG passphrase file
+- `encryption` *(string, optional)*: How archives are encrypted
+  - **`"gpg"`** (default): AES-256 with the passphrase of `encrypt_passphrase_file`, which also decrypts
+  - **`"age"`**: post-quantum public keys of `age_recipients_file`. The server can't decrypt. See [age Mode](#-age-mode-post-quantum-public-keys)
+  - Any other value is refused (exit code 1)
+
+- `age_recipients_file` *(string, `age` mode)*: File with the public keys (`age1pq1...`), one per line, `#` for comments
+  - Default: `"/etc/hedgii/recipients.txt"`
+  - Each key can restore the backups on its own: put the main one and a spare one
+  - A missing or empty file, a private key, a classic (non post-quantum) key or a mistyped key stops the run before anything is collected (exit code 1). Check with `hedgii validate-config`
+
+- `encrypt_passphrase_file` *(string, required in `gpg` mode)*: Path to GPG passphrase file
   - Must be readable by hedgii user only (chmod 600)
   - Contains plain text passphrase for GPG encryption
   - Example setup: `echo "your_passphrase" | sudo tee /etc/hedgii/gpg_passphrase && sudo chmod 600 /etc/hedgii/gpg_passphrase`
@@ -375,7 +410,7 @@ Control Hedgii's behavior and sync options:
   - Default: `"tar.gz"`
   - **`"zip"`**: Windows-friendly, better integration, native support
   - **`"tar.gz"`**: Unix-standard, better compression, preserves permissions
-  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg`
+  - Affects output filename: `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.{gpg|age}` (older archives have no `_HOST`)
 
 #### **☁️ Sync Method Configuration**
 
@@ -664,10 +699,12 @@ sudo hedgii curl
 sudo hedgii peek
 
 # 🧹 Apply retention policy (list only with --dry-run)
-sudo hedgii prune [--dry-run]
+sudo hedgii prune [--dry-run|--force]
 
 # 🔍 Prove the latest backup is restorable (download, decrypt, test, compare with the report)
 sudo hedgii verify [--remote|--local] [--archive NAME]
+# age mode: compares checksums, the full check needs the private key, from a trusted machine
+hedgii verify --identity hedgii.key [--remote|--local] [--archive NAME]
 
 # 📣 Send a test message on every configured notification channel
 sudo hedgii test-notify
@@ -684,7 +721,7 @@ sudo hedgii validate-config
 # 📝 Edit configuration with nano
 sudo hedgii edit-config
 
-# 🔐 Change GPG encryption passphrase
+# 🔐 Change GPG encryption passphrase (gpg mode)
 sudo hedgii change-passphrase
 
 # 📦 Show current compression format information
@@ -813,7 +850,9 @@ sudo hedgii setup-sync
 # Check with: cat /etc/cron.d/hedgii-backup
 
 # Manual cron setup if needed
-echo "0 2 * * * root /usr/local/bin/hedgii curl >> /var/log/hedgii/cron.log 2>&1" | sudo tee /etc/cron.d/hedgii-backup
+# PATH: cron's default one has no /usr/local/bin, where age and rclone may be installed
+printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '0 2 * * * root /usr/local/bin/hedgii curl >> /var/log/hedgii/cron.log 2>&1' | sudo tee /etc/cron.d/hedgii-backup
 ```
 
 ### **Custom Scripts Integration**
@@ -841,9 +880,95 @@ Hedgii can execute any shell command as part of your backup:
 ## 🛡️ Security Features
 
 ### **🔐 Encryption**
-- **GPG AES-256 encryption** for all backup archives
-- **Passphrase protection** stored securely
+- **GPG AES-256 encryption** for all backup archives (`gpg` mode), with a passphrase stored on the server
+- **Post-quantum public key encryption** (`age` mode), with no decryption key on the server
 - **No plain text data** ever touches cloud storage
+
+### **🧬 age Mode (post-quantum public keys)**
+
+In `gpg` mode the same passphrase encrypts and decrypts, so it has to be readable on every server:
+whoever takes the server can read all its backups. In `age` mode the server only holds public keys
+(hybrid ML-KEM-768 + X25519, so an archive captured today stays unreadable for a future quantum
+computer). The private key is generated on **your** computer and never leaves your hands.
+
+⚠️ **No private key, no restore.** Nobody can recover it, the server included. Generate a spare
+pair, store both in different places, and test a restore before trusting the setup.
+
+#### **1. Generate the keys, on your own computer**
+
+Get [age](https://github.com/FiloSottile/age/releases) 1.3.1 or later (`brew install age` on macOS;
+on Linux, `sudo bash scripts/install-age.sh` installs the pinned version after checking its SHA-256;
+on Windows, the `windows-amd64.zip` of the release). Then, in a terminal:
+
+```bash
+age-keygen -pq -o hedgii.key              # private key (AGE-SECRET-KEY-PQ-1...)
+age-keygen -y -o hedgii.pub hedgii.key    # public key: 1 line age1pq1... (about 1960 characters)
+age-keygen -pq -o hedgii-spare.key        # same for the spare pair
+age-keygen -y -o hedgii-spare.pub hedgii-spare.key
+```
+
+On Windows, write `.\age-keygen.exe`, and keep `-o`: a PowerShell `>` redirect writes UTF-16, which is refused.
+
+#### **2. Store the private keys, in at least two places that are not your servers**
+
+Only the `AGE-SECRET-KEY-PQ-1...` line of the file matters (77 characters; the `#` lines are comments): a password
+manager, an offline USB stick and a printed copy in a safe place all work. To keep a file protected by a passphrase:
+`age -p -o hedgii.key.age hedgii.key` (Hedgii and age read it directly and ask for the passphrase). To keep it off the disk of your computer too,
+give it through a pipe: `--identity <(your-password-manager show hedgii-key)`.
+Never copy a private key to a server, not even to test.
+
+#### **3. Set up the server, with the public keys only**
+
+```bash
+# From your computer: the two .pub files, nothing else
+scp hedgii.pub hedgii-spare.pub SERVER:
+
+# On the server, from the Hedgii checkout
+sudo bash scripts/install-age.sh          # age >= 1.3.1 (Debian 13 has 1.2.1)
+cat ~/hedgii.pub ~/hedgii-spare.pub | sudo tee /etc/hedgii/recipients.txt
+```
+
+In `/etc/hedgii/hedgii_config.json`: `"encryption": "age"` and
+`"age_recipients_file": "/etc/hedgii/recipients.txt"`. Then:
+
+```bash
+sudo hedgii validate-config               # refuses anything but post-quantum public keys
+sudo hedgii curl
+```
+
+`validate-config`, the log and the report of each backup show the id of each key. To compare it with yours:
+`age-keygen -y hedgii.key | tr -d '\n' | sha256sum | cut -c1-16`.
+
+#### **4. Restore once, from your computer, with the private key only**
+
+This is the only proof that **your** private key opens **your** backups. See
+[Restoring a Backup](#️-restoring-a-backup).
+
+#### **What each run checks**
+
+The archive is encrypted for your public keys plus a single-use control key, then decrypted entirely
+with that key (and listed, for TAR.GZ). Only then does it get its final name, a recorded SHA-256,
+and an upload; until that point it is a `.partial.XXXXXX` file that nothing counts as a backup. The control
+key only exists in the memory of the backup process: it is never written to disk, logged or passed as
+an argument, and disappears with the process, even with `kill -9`. If the encryption, the control or the
+upload fails, or if the run is interrupted, the exit code is not zero and no older backup is deleted.
+
+#### **Moving from gpg to age**
+
+1. Before switching, raise `retention.local_keep_days` (90 for instance): with the default settings, your local
+   `.gpg` archives are gone after a week, and they are your only safety net if the new key is wrong.
+2. Follow steps 1 to 4 above. Leave `encrypt_passphrase_file` in the configuration: `verify` needs it for the `.gpg`
+   archives. Retention, `peek` and `verify` handle both types side by side.
+3. Once the restore of step 4 works, set `local_keep_days` back.
+4. Keep the old passphrase offline until the last `.gpg` archive is gone, remote included. Then delete it from the servers, with the
+   `gpg_passphrase.backup.*` files left by `change-passphrase`. `hedgii-doctor` reminds you.
+
+#### **What it does not protect from**
+
+- **Deletion**: a compromised server can still write to its remote storage, so it can delete or replace backups. Use versioning
+  or immutability on the storage side.
+- **Forgery**: anyone who has the public key can create a valid archive. Decrypting proves that an archive is complete, not who made it.
+- **What the server sees**: it reads the data in clear while it backs it up.
 
 ### **🔒 Access Control**
 - Configuration files secured with proper permissions
@@ -872,12 +997,27 @@ A notification failure is logged as WARN and never fails the backup.
 Validate with `hedgii test-notify`.
 
 A successful run is reported as `warning` when it logged an `[ERROR]` (a non-blocking command
-failed, for instance) or when an older archive is still waiting to be uploaded.
+failed, for instance), when the backup is incomplete (exit code 8) or when an older archive is still waiting to be uploaded.
 
 ## ♻️ Restoring a Backup
 
-Archives are `hedgii_backup_YYYYMMDD_HHMMSS.{zip|tar.gz}.gpg`, in `backup_dir` and on the remote.
-`scripts/decrypt.sh` detects the format (from the name, or from the content).
+Archives are `hedgii_backup_YYYYMMDD_HHMMSS_HOST.{zip|tar.gz}.{gpg|age}`, in `backup_dir` and on the remote
+(older ones have no `_HOST`).
+`scripts/decrypt.sh` detects the format and the encryption (from the name, or from the content).
+
+#### **`.age` archives (age mode)**
+
+From your computer, with the archive and your private key, nothing else:
+```bash
+rclone copy onedrive:hedgii-backups/my-server/hedgii_backup_20261018_020000_HOST.zip.age .
+bash scripts/decrypt.sh --identity hedgii.key hedgii_backup_20261018_020000_HOST.zip.age ./restored
+```
+
+Without the script (on Windows for instance, with `.\age.exe`):
+`age -d -i hedgii.key -o backup.zip FILE.zip.age`, then open `backup.zip` (or `tar -xzf` for a `.tar.gz`).
+If age prints an error, don't use the output: it is incomplete.
+
+#### **`.gpg` archives (gpg mode)**
 
 **On the server (Hedgii config present)**: the passphrase file comes from the config.
 ```bash
@@ -891,7 +1031,8 @@ rclone copy onedrive:hedgii-backups/hedgii_backup_20261018_020000.zip.gpg .
 ```
 
 Without the script: `gpg --decrypt FILE.gpg > archive`, then `unzip archive` or `tar -xzf archive`.
-`hedgii_backup_report.txt` at the root of the archive lists what it contains; databases are in
+
+In both cases, `hedgii_backup_report.txt` at the root of the archive lists what it contains; databases are in
 the `output_file` paths of the custom commands (`databases/...`).
 
 ## 🔍 Restore Tests
@@ -904,6 +1045,20 @@ needs no more disk than the downloaded `.gpg` (nothing at all with `--local`); Z
 decrypted copy as well. That space is checked first (`min_free_space_ratio`, exit code 7). The temp dir is removed on every exit path, the result goes
 through the notifications, and it exits 6 on failure. The installer offers a weekly cron entry
 (`/etc/cron.d/hedgii-backup`). With the OneDrive client (upload-only), it checks the local archive.
+
+**age mode**: the server can't decrypt, so `hedgii verify` compares the archive with the SHA-256 recorded when it was created and
+fully decrypted (`hedgii_checksums.*.sha256` in `backup_dir`, kept after the local archive is pruned). By default it checks the last archive
+made by **this** machine, and fails when it is not on the remote. The remote archive is read as a stream,
+without using disk space. This proves that the archive is intact, **not** that your private key opens it: run the full check
+now and then from a trusted Linux machine (or WSL), with `jq`, `rclone` and age installed. It only needs a small configuration file:
+
+```bash
+echo '{"settings": {"encryption": "age", "rclone_remote": "onedrive:hedgii-backups/my-server/",
+  "rclone_config": "'"$HOME"'/.config/rclone/rclone.conf", "sync_method": "rclone",
+  "backup_dir": "'"$HOME"'/hedgii-verify"}}' > hedgii-verify.json
+export HEDGII_CONFIG_FILE="$PWD/hedgii-verify.json" HEDGII_LOG_FILE="$PWD/hedgii-verify.log" HEDGII_LOCK_FILE=/tmp/hedgii-verify.lock
+bash hedgii.sh verify --identity hedgii.key
+```
 
 
 ## 📊 Monitoring & Reporting
@@ -933,6 +1088,16 @@ sudo cp config/hedgii_config.json.example /etc/hedgii/hedgii_config.json
 sudo cat /etc/hedgii/gpg_passphrase
 sudo chmod 600 /etc/hedgii/gpg_passphrase
 ```
+
+**❌ "post-quantum keys need 1.3.1 or later" / "Missing dependency: age"**
+```bash
+# The age package of the distribution is too old: install the pinned one in /usr/local/bin
+sudo bash scripts/install-age.sh
+```
+
+**❌ "No checksum recorded here for ..."** (`verify`, age mode)
+The archive was made by another machine, or `hedgii_checksums.*.sha256` was lost. Run the full check
+from a trusted machine: `hedgii verify --identity hedgii.key --archive NAME`.
 
 **❌ "Custom command timeout"**
 ```bash
@@ -1022,6 +1187,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - **🌸 Kawaii Culture** - for making technology more adorable
 - **💻 Open Source Community** - for sharing knowledge and tools
 - **🔐 GPG Team** - for providing rock-solid encryption
+- **🧬 [age](https://github.com/FiloSottile/age)** - for simple post-quantum encryption
 
 ---
 
