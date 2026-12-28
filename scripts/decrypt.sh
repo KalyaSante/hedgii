@@ -64,7 +64,8 @@ if [[ "$ENCRYPTION" == "age" ]]; then
         hedgii_log "ERROR" "This archive is encrypted with a public key: give the private key with --identity <file>"
         exit 1
     fi
-    if [[ ! -f "$IDENTITY" || ! -r "$IDENTITY" ]]; then
+    # A pipe is fine: --identity <(password-manager show key), the key is then never on the disk
+    if [[ -d "$IDENTITY" || ! -r "$IDENTITY" ]]; then
         hedgii_log "ERROR" "Private key file not found or unreadable: $IDENTITY"
         exit 1
     fi
@@ -117,7 +118,7 @@ fail() { hedgii_log "ERROR" "$1"; exit 1; }
 # Fallback: decrypt to temp file and sniff the type
 if [[ -z "$FORMAT" ]]; then
     TMP_FILE=$(umask 077 && mktemp) || fail "Cannot create temporary file"
-    decrypt_to > "$TMP_FILE" || fail "Failed to decrypt backup ($WRONG_SECRET or corrupted file)!"
+    decrypt_to > "$TMP_FILE" || fail "Failed to decrypt backup ($WRONG_SECRET, corrupted file, or full disk: see the error above)!"
     MAGIC=$(head -c 2 "$TMP_FILE" | od -An -tx1 | tr -d ' \n')
     case "$MAGIC" in
         504b) FORMAT="zip" ;;
@@ -130,14 +131,14 @@ if [[ "$FORMAT" == "zip" ]]; then
     command -v unzip >/dev/null 2>&1 || fail "unzip is required to restore ZIP backups"
     if [[ -z "$TMP_FILE" ]]; then
         TMP_FILE=$(umask 077 && mktemp) || fail "Cannot create temporary file"
-        decrypt_to > "$TMP_FILE" || fail "Failed to decrypt backup ($WRONG_SECRET or corrupted file)!"
+        decrypt_to > "$TMP_FILE" || fail "Failed to decrypt backup ($WRONG_SECRET, corrupted file, or full disk: see the error above)!"
     fi
     unzip -q -o "$TMP_FILE" -d "$OUTPUT_DIR" || fail "Failed to extract ZIP archive (corrupted?)"
 else
     if [[ -n "$TMP_FILE" ]]; then
         tar -xzf "$TMP_FILE" -C "$OUTPUT_DIR" || fail "Failed to extract TAR.GZ archive (corrupted?)"
     else
-        decrypt_to | tar -xzf - -C "$OUTPUT_DIR" || fail "Failed to decrypt or extract backup ($WRONG_SECRET or corrupted file)!"
+        decrypt_to | tar -xzf - -C "$OUTPUT_DIR" || fail "Failed to decrypt or extract backup ($WRONG_SECRET, corrupted file, or full disk: see the error above)!"
     fi
 fi
 
@@ -156,5 +157,9 @@ if [[ -n "$REPORT" ]]; then
 fi
 
 hedgii_log "KAWAII" "✅ Successfully uncurled! Your data is restored to: $OUTPUT_DIR"
+if [[ -n "$REPORT" ]] && grep -q '^⚠️ INCOMPLETE BACKUP' "$REPORT"; then
+    hedgii_log "ERROR" "This backup was INCOMPLETE when it was made, an older one may hold what it lacks:"
+    sed -n '/^⚠️ INCOMPLETE BACKUP/,/^$/s/^- /   - /p' "$REPORT" | LC_ALL=C tr -d '\001-\010\013-\037\177'    # no terminal codes
+fi
 hedgii_log "INFO" "Contents:"
 ls -la "$OUTPUT_DIR"

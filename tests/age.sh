@@ -63,7 +63,7 @@ cat "$KEYS/main.pub" "$KEYS/spare.pub" > "$TMP/recipients.txt"
 
 export HEDGII_CONFIG_FILE="$TMP/config.json"
 export HEDGII_LOG_FILE="$TMP/hedgii.log"
-LEDGER="$BACKUPS/hedgii_checksums.$(realpath -m "$HEDGII_CONFIG_FILE" | tr -d '\n' | sha256sum | cut -c1-8).sha256"   # checksums of the age archives
+LEDGER="$BACKUPS/hedgii_checksums.$(hostname | tr -c 'A-Za-z0-9\n-' '-').$(realpath -m "$HEDGII_CONFIG_FILE" | tr -d '\n' | sha256sum | cut -c1-8).sha256"   # checksums of the age archives
 export HEDGII_LOCK_FILE="$TMP/hedgii.lock"
 
 # write_config <format> [extra jq filter]: age mode by default
@@ -266,7 +266,7 @@ EOF
     for fmt in tar.gz zip; do
         write_config "$fmt"
         # The caller may already export variables of the same name: bash would export the new values too
-        run_rc env PATH="$spy/bin:$PATH" AGE_IDENTITY=x AGE_CONTROL_RECIPIENT=x bash -x "$ROOT/hedgii.sh" curl
+        run_rc env PATH="$spy/bin:$PATH" AGE_IDENTITY=x AGE_CONTROL_RECIPIENT=x bash -a -x "$ROOT/hedgii.sh" curl
         check "$fmt: curl exits 0 (got $rc)" test "$rc" -eq 0
     done
     local keys; keys=$(sort -u "$spy/generated" | wc -l)
@@ -390,7 +390,7 @@ EOF
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
     check "archive name already taken: curl exits 0 (got $rc)" test "$rc" -eq 0
     check "archive name already taken: the old one is untouched" test "$(cat "$BACKUPS/hedgii_backup_20200103_000000_srv.tar.gz.age")" = old
-    check "archive name already taken: the new one has another name" age -d -i "$KEYS/main.key" -o /dev/null "$BACKUPS/hedgii_backup_20200103_000000_srv-2.tar.gz.age"
+    check "archive name already taken: the new one has another name" age -d -i "$KEYS/main.key" -o /dev/null "$BACKUPS/hedgii_backup_20200103_000000_srv_2.tar.gz.age"
     rm -f "$BACKUPS"/hedgii_backup_20200103_000000_srv*
     # The checksum can't be recorded
     rm -f "$fake/"*
@@ -605,6 +605,12 @@ PY
     run_rc hedgii curl
     check "next run exits 0 (got $rc)" test "$rc" -eq 0
     refute "next run removes the .partial file" bash -c 'ls "$1" | grep -q "\.partial"' _ "$BACKUPS"
+    # Between the final name and the checksum: both or none
+    rm -f "$fake/"* "$TMP/flag"; write_config tar.gz '.retention = {local_keep_last: 99}'
+    printf '#!/bin/sh\n"%s" "$@"; rc=$?\ncase "$*" in "-n "*.partial.*) touch "%s"; sleep 2 ;; esac\nexit $rc\n' "$(command -v mv)" "$TMP/flag" > "$fake/mv"; chmod +x "$fake/mv"; sleep 1
+    result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "TERM right after the final name: exits 143 (got $result)" test "$result" = "143 0"
+    run_rc hedgii verify --local; check "TERM right after the final name: the archive has its checksum (got $rc)" test "$rc" -eq 0
     # The exit code is the usual one of a signal
     sleep 1
     slow encrypt
@@ -676,6 +682,18 @@ section_parallel() {
     rc=0; PATH="$fake:$PATH" config "$b" curl || rc=$?; check "flock not supported in backup_dir: curl exits 0 (got $rc)" test "$rc" -eq 0
     rm -f "$fake/flock" "$BACKUPS"/hedgii_run.*
 
+    # Two machines with the same configuration path and a common backup_dir (network share)
+    machine() { local n="$1"; shift; mkdir -p "$TMP/m-$n"; printf '#!/bin/sh\necho %s\n' "$n" > "$TMP/m-$n/hostname"; chmod +x "$TMP/m-$n/hostname"
+        PATH="$TMP/m-$n:$PATH" HEDGII_LOCK_FILE="$TMP/m-$n/lock" HEDGII_LOG_FILE="$TMP/m-$n/log" bash "$ROOT/hedgii.sh" "$@" >>"$TMP/run.out" 2>&1; }
+    old_backups
+    write_config tar.gz "$AGGRESSIVE | .backup_sources[0].source = \"$TMP/nfs-missing\""
+    rc=0; machine web-1 curl || rc=$?; check "shared backup_dir, two machines: the incomplete one exits 8 (got $rc)" test "$rc" -eq 8
+    write_config tar.gz "$AGGRESSIVE"; sleep 1
+    rc=0; machine web-2 curl || rc=$?; check "shared backup_dir, two machines: the other exits 0 (got $rc)" test "$rc" -eq 0
+    check "shared backup_dir, two machines: nothing deleted" bash -c 'ls "$1" | grep -c "_2020010.*[ge]$" | grep -qx 3' _ "$BACKUPS"
+    for f in web-1 web-2; do rc=0; machine $f verify --remote || rc=$?; check "shared backup_dir, two machines: verify of $f exits 0 (got $rc)" test "$rc" -eq 0; done
+    rm -f "$BACKUPS"/hedgii_retention_suspended.* "$BACKUPS"/hedgii_backup_2020010* "$REMOTE"/hedgii_backup_2020010*
+
     # One is incomplete: the retention of the other must not delete the archives they share
     write_config tar.gz "$AGGRESSIVE | .backup_sources[0].source = \"$TMP/unmounted\""; cp "$HEDGII_CONFIG_FILE" "$a"
     write_config tar.gz "$AGGRESSIVE"; cp "$HEDGII_CONFIG_FILE" "$b"
@@ -729,6 +747,10 @@ section_verify() {
         done
         check "$fmt: verify passes again on the restored file" hedgii verify --remote --archive "$name"
     done
+    # Straight from a password manager, never written to disk
+    check "$fmt: verify with the key from a pipe" bash -c 'bash "$1/hedgii.sh" verify --local --identity <(cat "$2") --archive "$3" >/dev/null 2>&1' _ "$ROOT" "$KEYS/main.key" "$(basename "$(newest zip.age)")"
+    check "$fmt: decrypt.sh with the key from a pipe" bash -c 'bash "$1/scripts/decrypt.sh" --identity <(cat "$2") "$3" "$4" >/dev/null 2>&1' _ "$ROOT" "$KEYS/main.key" "$(newest zip.age)" "$TMP/from-pipe"
+    check "$fmt: restored with the key from a pipe" test -s "$TMP/from-pipe/data/dir/file.txt"
     # A trusted machine: another config, its own empty backup_dir, no public key, only the remote in common
     write_config tar.gz '.settings.backup_dir = ($tmp + "/pc-backups") | .settings.age_recipients_file = "/nonexistent" | del(.backup_sources, .custom_commands)'
     : > "$TMP/run.out"
@@ -974,10 +996,32 @@ check_incomplete() { # <age|gpg>
     local silent='.custom_commands[0].command = "true" | .custom_commands[0].output_file = "files.tar.gz" | .custom_commands[0].continue_on_error = false'
     prepare "$silent"; incomplete "blocking command with an empty .tar.gz" "Fake dump"
     prepare "$silent | .custom_commands[0].require_output = false"; complete "the same, declared optional"
+    prepare "$silent | .custom_commands[0].allow_empty = true"; complete "the same, allowed to be empty"
+    prepare "$silent | .custom_commands[0] |= (.allow_empty = true | .output_file = \"dump.sql\")"; complete "blocking .sql allowed to be empty"
+    prepare "$dump | .custom_commands[0].allow_empty = true"; incomplete "failed dump allowed to be empty" "Fake dump"
     prepare "$dump | .custom_commands[0].output_file = \"system/keys.txt\" | .custom_commands[0].command = \"yes | head -n 100000 | head -n 5\""; complete "side command cut short by head"
     prepare "$dump | .custom_commands[0].output_file = \"system/docker.txt\""; complete "failed side command"
     prepare "$dump | .custom_commands[0].output_file = \"system/list.txt\" | .custom_commands[0].require_output = true"; incomplete "failed command with require_output" "Fake dump"
     prepare "$dump | .custom_commands[0].require_output = false"; complete "failed dump declared optional"
+
+    # The archive itself says what it lacks: in its report, when it is restored, and when it is verified
+    prepare "$source | $dump"; run_rc hedgii curl
+    local made restored="$TMP/restored-incomplete"; made=$(newest "$enc"); : > "$TMP/run.out"; rm -rf "$restored"
+    if [[ $enc == age ]]; then run_rc bash "$ROOT/scripts/decrypt.sh" --identity "$KEYS/main.key" "$made" "$restored"
+    else run_rc bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$made" "$restored"; fi
+    check "$enc, incomplete archive: restored all the same (got $rc)" test "$rc" -eq 0
+    check "$enc, incomplete archive: decrypt.sh says what is missing" bash -c 'grep -q "INCOMPLETE" "$1" && grep -q "$2" "$1" && grep -q "Fake dump" "$1"' _ "$TMP/run.out" "$disk"
+    check "$enc, incomplete archive: the report says what is missing" bash -c 'grep -q "INCOMPLETE" "$1" && grep -q "$2" "$1" && grep -q "Fake dump" "$1" && ! grep -q "Your data is safe" "$1"' _ "$restored/hedgii_backup_report.txt" "$disk"
+    : > "$TMP/run.out"; if [[ $enc == age ]]; then run_rc hedgii verify --local --identity "$KEYS/main.key"; else run_rc hedgii verify --local; fi
+    check "$enc, incomplete archive: verify passes but warns (got $rc)" bash -c '[[ $1 -eq 0 ]] && grep -q "WARN.*INCOMPLETE.*$3" "$2"' _ "$rc" "$TMP/run.out" "$disk"
+    prepare "$source | .settings.rclone_remote = \"missing:x/\""; run_rc hedgii curl
+    check "$enc, incomplete and not sent: the log says both (got $rc)" bash -c '[[ $1 -eq 4 ]] && grep -q "\[ERROR\].*INCOMPLETE.*$3" "$2"' _ "$rc" "$HEDGII_LOG_FILE" "$disk"
+    mkdir "$disk"; echo x > "$disk/x"; prepare "$source"; mkdir "$disk"; echo x > "$disk/x"; run_rc hedgii curl
+    : > "$TMP/run.out"; if [[ $enc == age ]]; then run_rc hedgii verify --local --identity "$KEYS/main.key"; else run_rc hedgii verify --local; fi
+    refute "$enc, complete archive: verify does not warn" logged 'INCOMPLETE'
+    # Advice for an empty output: not "require_output": false, which also hides the failures
+    prepare "$silent"; run_rc hedgii curl
+    refute "$enc, empty output: no advice that would hide failures" logged 'if it.s normal: "require_output": false'
 
     # Pruning by hand is not a way around
     prepare "$source"; run_rc hedgii curl; : > "$TMP/run.out"
@@ -1041,6 +1085,15 @@ EOF
     cp "$archive" "$REMOTE/hedgii_backup_29991231_000000_other.$suffix"; cp "$REMOTE/$(basename "$archive")" "$TMP/saved"; truncate -s 100 "$REMOTE/$(basename "$archive")"
     run_rc hedgii verify --remote; check "gpg mode, shared folder: verify checks the archive of this machine (got $rc)" test "$rc" -eq 6
     cp "$TMP/saved" "$REMOTE/$(basename "$archive")"; rm "$REMOTE"/hedgii_backup_29991231_*
+    # Renamed machine: its archives are still found, with a warning
+    mkdir "$TMP/renamed"; printf '#!/bin/sh\necho new-name\n' > "$TMP/renamed/hostname"; chmod +x "$TMP/renamed/hostname"; : > "$TMP/run.out"
+    run_rc env PATH="$TMP/renamed:$PATH" bash "$ROOT/hedgii.sh" verify --remote; check "gpg mode, renamed machine: verify exits 0 (got $rc)" test "$rc" -eq 0
+    check "gpg mode, renamed machine: WARN" logged 'WARN.*new-name'
+    # The second archive of the same second is one of ours too, web-1 is not web
+    local me; me=$(hostname | tr -c 'A-Za-z0-9\n-' '-')
+    cp "$TMP/passphrase" "$REMOTE/hedgii_backup_29991231_000000_$me-1.$suffix"; cp "$TMP/saved" "$REMOTE/hedgii_backup_29991230_000000_${me}_2.$suffix"; : > "$TMP/run.out"
+    run_rc hedgii verify --remote; check "gpg mode: verify takes HOST_2, not HOST-1 (got $rc)" logged "SUMMARY verify=success source=remote archive=hedgii_backup_29991230_000000_${me}_2"
+    rm "$REMOTE"/hedgii_backup_2999*
     # Archives from before the host was in the name
     mkdir "$TMP/kept"; mv "$REMOTE"/hedgii_backup_* "$TMP/kept/"; cp "$TMP/saved" "$REMOTE/hedgii_backup_20260101_020000.$suffix"
     check "gpg mode: verify finds archives without a host in their name" hedgii verify --remote

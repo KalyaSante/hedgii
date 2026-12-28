@@ -275,7 +275,7 @@ Execute commands to capture database dumps, system state, and more:
 - `timeout` *(integer, optional)*: Maximum execution time in seconds (default: 300)
 - `working_dir` *(string, optional)*: Directory to execute command in (default: "/tmp")
 - `continue_on_error` *(boolean, optional)*: Whether to continue backup if command fails (default: true). Older versions silently ignored an explicit `false`; it is now honored, so a failing blocking command (e.g. `mysqldump` on a server without MySQL) stops the backup with exit code 2
-- `require_output` *(boolean, optional)*: This output matters: the command fails if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and a failure makes the backup incomplete, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` ends with `.sql`, `.dump` or `.archive`. Other dumps and archives (`.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...) work the same way, except that an empty output makes the backup incomplete without failing the command. `false` turns all of this off. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
+- `require_output` *(boolean, optional)*: This output matters: the command fails if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and a failure makes the backup incomplete, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` ends with `.sql`, `.dump` or `.archive`. Other dumps and archives (`.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...) work the same way, except that an empty output makes the backup incomplete without failing the command. `false` turns all of this off. For an output that may be empty while failures still count, use `"allow_empty": true` instead. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
 - `stderr_file` *(string, optional)*: Relative path in the archive where the command's stderr is kept
 
 **Command Examples:**
@@ -352,6 +352,9 @@ Control Hedgii's behavior and sync options:
   - a command whose output is required failed: dumps and archives by default, see `require_output`. Other commands with
     `continue_on_error: true` don't count;
   - there is nothing to back up: `backup_sources` and `custom_commands` are empty, or misspelled.
+
+  The report inside the archive says what it lacks, and `decrypt.sh` and `verify` repeat it (except files that turned out to be unreadable while
+  archiving: only the log of the backup has them).
 
   Retention applies again after a complete backup (or once with `hedgii prune --force`). Remove obsolete sources and dumps from the configuration, or it
   stays suspended; if their data only exists in old archives, copy one elsewhere first. `hedgii validate-config` lists missing and empty sources.
@@ -910,7 +913,8 @@ On Windows, write `.\age-keygen.exe`, and keep `-o`: a PowerShell `>` redirect w
 
 Only the `AGE-SECRET-KEY-PQ-1...` line of the file matters (77 characters; the `#` lines are comments): a password
 manager, an offline USB stick and a printed copy in a safe place all work. To keep a file protected by a passphrase:
-`age -p -o hedgii.key.age hedgii.key` (Hedgii and age read it directly and ask for the passphrase).
+`age -p -o hedgii.key.age hedgii.key` (Hedgii and age read it directly and ask for the passphrase). To keep it off the disk of your computer too,
+give it through a pipe: `--identity <(your-password-manager show hedgii-key)`.
 Never copy a private key to a server, not even to test.
 
 #### **3. Set up the server, with the public keys only**
