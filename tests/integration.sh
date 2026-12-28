@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-cleanup() { [[ -n "${HTTP_PID:-}" ]] && kill "$HTTP_PID" 2>/dev/null; [[ -n "${KEEP_TMP:-}" ]] || rm -rf "$TMP"; }
+cleanup() { [[ -z "${SMALL:-}" ]] || $SUDO umount "$SMALL" 2>/dev/null || true; [[ -n "${HTTP_PID:-}" ]] && kill "$HTTP_PID" 2>/dev/null; [[ -n "${KEEP_TMP:-}" ]] || rm -rf "$TMP"; }
 trap cleanup EXIT
 
 for dep in age age-keygen diff gpg jq rclone rsync tar unzip zip flock; do
@@ -316,6 +316,45 @@ sleep 1; hedgii curl || ko "direct, destination taken by a command"
 bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-taken" >>"$TMP/run.out" 2>&1
 check "direct, destination taken by a command: the source is in the archive" test "$(find "$TMP/restore-taken" -name first.txt | wc -l)" -eq 1 -a -f "$TMP/restore-taken/first/extra.txt"
 rm -rf "$LIVE"
+
+# A destination with a trailing slash is the same directory
+for mode in copy direct; do
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources[0].destination = \"first/\""
+    sleep 1; hedgii curl || ko "$mode, trailing slash"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-slash-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, destination with a trailing slash: in the archive, at its place" test -f "$TMP/restore-slash-$mode/first/nested/first.txt"
+done
+
+# Direct mode keeps its file lists next to staging, in a shared directory: nobody else can prepare them
+mkdir "$TMP/shared"; chmod 1777 "$TMP/shared"
+write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .settings.staging_dir = \"$TMP/shared/st\" | .custom_commands[0].command = \"stat -c '%a %n' $TMP/shared/st.*; echo x\" | .custom_commands[0].output_file = \"modes.txt\""
+sleep 1; hedgii curl || ko "direct, shared staging parent"
+bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-shared" >>"$TMP/run.out" 2>&1
+check "direct: the directory of the lists is private, and there before any command runs" bash -c 'grep -q "\.lists$" "$1" && ! grep -qv "^700 \|^x$" "$1"' _ "$TMP/restore-shared/modes.txt"
+
+# Direct mode with a full staging disk: the file lists are cut short. Never a success with files missing.
+SUDO=""; [[ $EUID -eq 0 ]] || SUDO="sudo -n"
+mkdir -p "$TMP/small" "$TMP/many"; (cd "$TMP/many" && seq -f 'a-quite-long-file-name-to-fill-the-list-%05.0f.txt' 6000 | xargs touch)
+if $SUDO mount -t tmpfs -o size=2m,mode=777 tmpfs "$TMP/small" 2>/dev/null; then
+    SMALL="$TMP/small"
+    for fmt in tar.gz zip; do for size in 8 60 250 400 500 700 900 1300; do
+        $SUDO mount -o "remount,size=${size}k" "$SMALL"
+        write_config "$fmt" "test:$REMOTE/" ".settings.staging_mode = \"direct\" | .settings.min_free_space_ratio = 0 | .settings.staging_dir = \"$SMALL/st\" | .custom_commands = [] | .backup_sources = [{source: \"$TMP/many\", destination: \"many\", description: \"Many files\"}]"
+        : > "$HEDGII_LOG_FILE"; before=$(newest_archive "$fmt"); sleep 1
+        rc=0; TMPDIR="$SMALL" hedgii curl || rc=$?
+        archive=$(newest_archive "$fmt"); files=none
+        if [[ "$archive" != "$before" ]]; then
+            gpg --batch -q --passphrase-file "$TMP/passphrase" -d "$archive" > "$TMP/plain"
+            files=$( (if [[ "$fmt" == zip ]]; then unzip -Z1 "$TMP/plain"; else tar -tzf "$TMP/plain"; fi) 2>/dev/null | grep -c 'long-file-name') || true
+        fi
+        check "direct $fmt, ${size}k of staging: complete, or a failure (code $rc, $files files)" bash -c '[[ "$2" == 6000 || ( "$1" -ne 0 && "$2" == none ) ]]' _ "$rc" "$files"
+    done; done
+    $SUDO umount "$SMALL"; SMALL=""
+else
+    [[ -z "${CI:-}" ]] || ko "full staging disk: can't mount a tmpfs"
+    echo "skip - full staging disk (needs root or passwordless sudo)"
+fi
+rm -rf "$TMP/many"
 
 # Remote retention stays in its folder: the ones below may belong to other servers
 mkdir -p "$REMOTE/other-server/deep"
