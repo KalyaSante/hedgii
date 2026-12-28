@@ -25,10 +25,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y gpg jq rclone rsync unzip zip
+      - name: Pinned age binaries match their SHA-256 on every architecture
+        run: for arch in amd64 arm64 arm; do bash scripts/install-age.sh --arch "$arch" --download-only "$RUNNER_TEMP/age"; done
+      - name: Install the pinned age
+        run: sudo bash scripts/install-age.sh && age --version && age-keygen --version
       - name: Command dispatcher tests
         run: bash tests/test_commands.sh
       - name: Backup and restore integration tests
         run: bash tests/integration.sh
+      - name: age mode failure and safety tests
+        run: bash tests/age.sh
+      - name: Installer tests (isolated copy of the system)
+        run: sudo bash tests/install.sh
 
   # A version bump reaching master becomes a tag + GitHub release, once the checks are green
   release:

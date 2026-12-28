@@ -48,7 +48,7 @@ EOF
 test_script_syntax() {
     test_log "INFO" "Testing script syntax..."
     
-    local scripts=("hedgii.sh" "install.sh" "uninstall.sh" "scripts/hedgii-doctor.sh")
+    local scripts=("hedgii.sh" "install.sh" "uninstall.sh" "scripts/hedgii-doctor.sh" "scripts/decrypt.sh" "scripts/install-age.sh")
     local syntax_errors=0
     
     for script in "${scripts[@]}"; do
