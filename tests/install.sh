@@ -73,6 +73,29 @@ check "age install: backup exits 0 (got $rc)" test "$rc" -eq 0
 rc=0; bash "$ROOT/scripts/decrypt.sh" --identity "$TMP/main.key" "$TMP"/remote/hedgii_backup_*.zip.age "$TMP/restored" >> "$TMP/out" 2>&1 || rc=$?
 check "age install: backup restored (got $rc)" cmp "$TMP/src/file.txt" "$TMP/restored/data/file.txt"
 
+# OneDrive client (its directories are under /etc): an interrupted upload leaves nothing in the sync
+# folder, or the next sync would send it, truncated or not
+cp "$CFG" "$TMP/rclone.json"; jq '.settings.sync_method = "onedrive"' "$TMP/rclone.json" > "$CFG"
+SYNC=/etc/hedgii/onedrive/sync; mkdir -p "$SYNC"; echo x > /etc/hedgii/onedrive/config
+printf '#!/bin/sh\nfind "%s" -type f -printf "%%f %%s\\n" >> "%s/sent"\n' "$SYNC" "$TMP" > "$TMP/bin/onedrive"; chmod +x "$TMP/bin/onedrive"
+in_sync() { find "$SYNC" -type f | wc -l; }
+sleep 1; rc=0; hedgii curl > "$TMP/out" 2>&1 || rc=$?
+check "OneDrive: backup exits 0 (got $rc)" test "$rc" -eq 0
+newest=$(cd /var/backups/hedgii && find . -name '*.age' -printf '%T@ %f %s\n' | sort -n | tail -1 | cut -d' ' -f2-)
+check "OneDrive: the whole archive was in the sync folder, under its name" test "$(cat "$TMP/sent")" = "$newest"
+check "OneDrive: nothing left in the sync folder" test "$(in_sync)" -eq 0
+interrupted() { # <label>
+    rm -f "$TMP/flag"; sleep 1; hedgii curl > "$TMP/out" 2>&1 & pid=$!
+    for _ in $(seq 100); do [[ -e "$TMP/flag" ]] && break; sleep 0.1; done
+    check "OneDrive, stopped $1: something was in the sync folder" test "$(in_sync)" -eq 1
+    kill -TERM "$pid"; rc=0; wait "$pid" || rc=$?
+    check "OneDrive, stopped $1: exits 143 (got $rc)" test "$rc" -eq 143
+    check "OneDrive, stopped $1: nothing left in the sync folder" test "$(in_sync)" -eq 0
+}
+printf '#!/bin/sh\ntouch "%s/flag"; exec sleep 30\n' "$TMP" > "$TMP/bin/onedrive"; interrupted "during the sync"
+printf '#!/bin/sh\ncase "$*" in *onedrive/sync*) head -c 100 "$1" > "$2"; touch "%s/flag"; exec sleep 30 ;; esac\nexec "%s" "$@"\n' "$TMP" "$(command -v cp)" > "$TMP/bin/cp"; chmod +x "$TMP/bin/cp"; interrupted "during the copy"
+rm "$TMP/bin/cp" "$TMP/bin/onedrive"; cat "$TMP/rclone.json" > "$CFG"
+
 # --- Second run on the same machine: nothing asked again, nothing changed ---
 before=$(sha256sum "$CFG" /etc/hedgii/recipients.txt)
 install < <(printf '%s\n' n 3 15 y)

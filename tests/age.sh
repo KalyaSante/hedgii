@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SECTIONS=(config dependencies keys control disk upload interrupt verify retention incomplete_age incomplete_gpg gpg names restore tools)
+SECTIONS=(config dependencies keys control disk upload interrupt parallel verify retention incomplete_age incomplete_gpg gpg names restore tools)
 
 for dep in age age-keygen cmp diff flock gpg jq perl python3 rclone rsync tar unzip zip; do
     command -v "$dep" >/dev/null 2>&1 || { echo "Missing dependency: $dep" >&2; exit 1; }
@@ -82,7 +82,7 @@ GPG_SETTINGS='del(.settings.encryption, .settings.age_recipients_file) | .settin
 
 hedgii() { bash "$ROOT/hedgii.sh" "$@" >>"$TMP/run.out" 2>&1; }
 run_rc() { rc=0; "$@" >>"$TMP/run.out" 2>&1 || rc=$?; }
-archives() { find "$BACKUPS" -maxdepth 1 -type f -name 'hedgii_backup_*' ! -name '*.uploaded' -printf '%f\n' | sort; }
+archives() { find "$BACKUPS" -maxdepth 1 -type f -name 'hedgii_backup_*' ! -name '*.uploaded' ! -name '*.partial' -printf '%f\n' | sort; }
 newest() { find "$BACKUPS" -maxdepth 1 -name "hedgii_backup_*.${1:-age}" -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-; }
 no_staging() { [[ -z "$(find "$TMP" -maxdepth 1 -name 'staging*' -print -quit)" ]]; }
 logged() { grep -qE -- "$1" "$TMP/run.out"; }
@@ -366,7 +366,7 @@ EOF
     # Altered right after its control (bad disk, bad RAM): the recorded checksum is the one of the archive
     # that was decrypted, so verify sees it
     rm -f "$fake/"*
-    printf '#!/bin/bash\n[[ "$1" == *.partial ]] && printf X >> "$1"\nexec "%s" "$@"\n' "$(command -v sync)" > "$fake/sync"; chmod +x "$fake/sync"
+    printf '#!/bin/bash\n[[ "$1" == *.partial.* ]] && printf X >> "$1"\nexec "%s" "$@"\n' "$(command -v sync)" > "$fake/sync"; chmod +x "$fake/sync"
     write_config tar.gz '.retention = {local_keep_last: 99}'; sleep 1
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
     check "altered after its control: the run itself saw nothing (got $rc)" test "$rc" -eq 0
@@ -385,10 +385,12 @@ EOF
     printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20200103_000000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$fake/date"; chmod +x "$fake/date"
     printf '#!/bin/sh\necho srv\n' > "$fake/hostname"; chmod +x "$fake/hostname"
     echo old > "$BACKUPS/hedgii_backup_20200103_000000_srv.tar.gz.age"
-    write_config tar.gz "$AGGRESSIVE"; snapshot
+    write_config tar.gz '.retention = {local_keep_last: 99}'
     run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
-    check "archive name already taken: curl exits 3 (got $rc)" test "$rc" -eq 3
-    check "archive name already taken: old backup untouched" unchanged
+    check "archive name already taken: curl exits 0 (got $rc)" test "$rc" -eq 0
+    check "archive name already taken: the old one is untouched" test "$(cat "$BACKUPS/hedgii_backup_20200103_000000_srv.tar.gz.age")" = old
+    check "archive name already taken: the new one has another name" age -d -i "$KEYS/main.key" -o /dev/null "$BACKUPS/hedgii_backup_20200103_000000_srv-2.tar.gz.age"
+    rm -f "$BACKUPS"/hedgii_backup_20200103_000000_srv*
     # The checksum can't be recorded
     rm -f "$fake/"*
     healthy "no sabotage"
@@ -466,6 +468,10 @@ section_upload() {
     check "truncated upload: curl exits 4 (got $rc)" test "$rc" -eq 4
     check "truncated upload: not marked as uploaded" test ! -e "$(newest).uploaded"
     check "truncated upload: said" logged 'incomplete'
+    printf '#!/bin/bash\nfor a; do if [[ "$a" == copy ]]; then for f; do [[ -f "$f" && "$f" == *.gpg ]] && head -c 100 "$f" > "%s/${f##*/}"; done; exit 0; fi; done\nexec "%s" "$@"\n' "$REMOTE" "$real" > "$fake/rclone"
+    write_config tar.gz "$GPG_SETTINGS"; run_rc env PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl
+    check "truncated upload, gpg: curl exits 4 (got $rc)" test "$rc" -eq 4
+    write_config tar.gz "$AGGRESSIVE"
     # Left by an interrupted upload under the final name (rclone before 1.63 has no temporary name): the
     # next run must not take it for the archive, and then delete the only good copy
     local good_age good_gpg="$BACKUPS/hedgii_backup_20260102_000000.zip.gpg"
@@ -534,17 +540,19 @@ PY
         [[ "$sig" == INT && "$target" == main && "$step" == collect ]] && continue
         label="$sig to $target during $step"
         slow "$step"; write_config tar.gz "$AGGRESSIVE"; snapshot
-        result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" "$sig" "$target" "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+        rm -rf "$TMP/tmpdir"; mkdir "$TMP/tmpdir"
+        result=$(TMPDIR="$TMP/tmpdir" PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" "$sig" "$target" "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
         read -r rc left <<<"$result"
         check "$label: non-zero exit code (got $rc)" bash -c '[[ "$1" =~ ^-?[0-9]+$ && "$1" != 0 ]]' _ "$rc"
         check "$label: no process left (got $left)" test "$left" -eq 0
         if [[ "$sig" != KILL ]]; then
             check "$label: nothing kept, nothing sent, old backups untouched" unchanged
             check "$label: staging removed" no_staging
+            check "$label: no temporary file left (they may hold passwords)" test -z "$(ls -A "$TMP/tmpdir")"
         else
             check "$label: no archive under its final name" bash -c '! ls "$1" | grep -v "_2020010" | grep -q "\.age$"' _ "$BACKUPS"
             check "$label: old backups untouched" bash -c 'cd "$1" && grep "_2020010" snapshot | sha256sum -c --quiet' _ "$TMP"
-            rm -rf "$TMP"/staging* "$BACKUPS"/*.partial "$BACKUPS/hedgii_staging.path"
+            rm -rf "$TMP"/staging* "$BACKUPS"/*.partial* "$BACKUPS"/hedgii_run.*
         fi
         [[ ! -s "$KEYS/spy" ]] || refute "$label: no control key on disk" grep -rqFf "$KEYS/spy" "$TMP" /dev/shm --exclude-dir=keys
         rm -f "$KEYS/spy"
@@ -560,7 +568,9 @@ PY
     # A custom command that ignores SIGTERM can't keep the run, or its lock, alive
     rm -f "$fake/"* "$TMP/flag"; mkdir -p "$fake"
     write_config tar.gz '.custom_commands[0].command = "trap \"\" TERM; touch \($tmp)/flag; while :; do sleep 1; done"'
-    result=$(OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    rm -rf "$TMP/tmpdir"; mkdir "$TMP/tmpdir"
+    result=$(TMPDIR="$TMP/tmpdir" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
+    check "command ignoring TERM: its temporary script is removed" test -z "$(ls -A "$TMP/tmpdir")"
     check "command ignoring TERM: exits 143, nothing left (got $result)" test "$result" = "143 0"
     check "command ignoring TERM: lock released" flock -n "$HEDGII_LOCK_FILE" true
     check "command ignoring TERM: staging removed" no_staging
@@ -588,12 +598,12 @@ PY
     slow encrypt
     write_config tar.gz
     PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" KILL group "$TMP/flag" bash "$ROOT/hedgii.sh" curl >/dev/null
-    check "killed run: leaves a .partial file" bash -c 'ls "$1" | grep -q "\.partial$"' _ "$BACKUPS"
+    check "killed run: leaves a .partial file" bash -c 'ls "$1" | grep -q "\.partial"' _ "$BACKUPS"
     : > "$TMP/run.out"; run_rc hedgii peek
     refute "killed run: peek does not count it as an archive" logged 'never uploaded.*partial'
     run_rc hedgii curl
     check "next run exits 0 (got $rc)" test "$rc" -eq 0
-    refute "next run removes the .partial file" bash -c 'ls "$1" | grep -q "\.partial$"' _ "$BACKUPS"
+    refute "next run removes the .partial file" bash -c 'ls "$1" | grep -q "\.partial"' _ "$BACKUPS"
     # The exit code is the usual one of a signal
     sleep 1
     slow encrypt
@@ -601,6 +611,67 @@ PY
     result=$(PATH="$fake:$PATH" OUT="$TMP/run.out" python3 "$TMP/interrupt.py" TERM main "$TMP/flag" bash "$ROOT/hedgii.sh" curl)
     check "SIGTERM exits 143 (got $result)" test "$result" = "143 0"
     check "SIGTERM is logged" logged 'ERROR.*[Ii]nterrupted'
+}
+
+# --- Two configurations on one machine, each with its lock: they may run at the same time, and share
+# --- backup_dir and staging_dir (default values) ---
+section_parallel() {
+    local fake="$TMP/fake" a="$TMP/a.json" b="$TMP/b.json" step pid; mkdir -p "$fake" "$TMP/src-b"; echo b > "$TMP/src-b/b.txt"
+    config() { HEDGII_CONFIG_FILE="$1" HEDGII_LOCK_FILE="$1.lock" HEDGII_LOG_FILE="$1.log" bash "$ROOT/hedgii.sh" "${@:2}" >>"$TMP/run.out" 2>&1; }
+    wait_flag() { local n; for n in $(seq 200); do [[ -e "$TMP/flag" ]] && return 0; sleep 0.05; done; return 1; }
+    old_backups
+    for step in collecting encrypting; do
+        rm -f "$fake/"* "$TMP/flag"
+        write_config tar.gz '.retention = {local_keep_last: 99} | .custom_commands += [{command: "sleep 0", description: "Wait", output_file: "wait.txt", timeout: 60}]'
+        [[ $step == encrypting ]] || sed -i "s#sleep 0#touch $TMP/flag; sleep 5#" "$HEDGII_CONFIG_FILE"
+        cp "$HEDGII_CONFIG_FILE" "$a"
+        write_config tar.gz ".retention = {local_keep_last: 99} | .backup_sources[0].source = \"$TMP/src-b\""; cp "$HEDGII_CONFIG_FILE" "$b"
+        [[ $step == collecting ]] || printf '#!/bin/sh\nfor a; do [ "$a" = -o ] && { "%s" "$@"; rc=$?; touch "%s"; sleep 5; exit $rc; }; done\nexec "%s" "$@"\n' "$REAL_AGE" "$TMP/flag" "$REAL_AGE" > "$fake/age"
+        [[ $step == collecting ]] || chmod +x "$fake/age"
+        PATH="$fake:$PATH" config "$a" curl & pid=$!
+        wait_flag || ko "parallel, $step: first run did not start"
+        sleep 1
+        rc=0; config "$b" curl || rc=$?; check "parallel, first one $step: the second run exits 0 (got $rc)" test "$rc" -eq 0
+        rc=0; wait "$pid" || rc=$?; check "parallel, first one $step: the first run exits 0 (got $rc)" test "$rc" -eq 0
+        rc=0; find "$BACKUPS" -name '*.age' -newer "$b" | while read -r f; do age -d -i "$KEYS/main.key" "$f" | tar -tzf - ; done > "$TMP/both" || rc=$?
+        check "parallel, first one $step: dump and source of the first, source of the second" test "$(grep -c 'databases/dump.sql$' "$TMP/both")" -eq 2 -a "$(grep -c 'data/dir/file.txt$' "$TMP/both")" -eq 1 -a "$(grep -c 'data/b.txt$' "$TMP/both")" -eq 1
+        check "parallel, first one $step: both checksums recorded" bash -c 'cd "$1" && for f in $(find . -name "*.age" -newer "$2" -printf "%f\n"); do grep -qF "$f" hedgii_checksums.sha256 || exit 1; done' _ "$BACKUPS" "$b"
+        check "parallel, first one $step: no staging left" no_staging
+        check "parallel, first one $step: no work file left" test -z "$(find "$BACKUPS" -name '*.partial*' -o -name 'hedgii_run.*')"
+        sleep 1
+    done
+    # Both start within the same second, as with two cron lines at 2:00: neither fails, neither overwrites
+    printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d_%%H%%M%%S ] && { echo 20260401_020000; exit; }\nexec "%s" "$@"\n' "$(command -v date)" > "$fake/date"; chmod +x "$fake/date"; rm -f "$TMP/flag"
+    PATH="$fake:$PATH" config "$a" curl & pid=$!
+    wait_flag || ko "same second: first run did not start"
+    mkdir "$TMP/fake2"; cp "$fake/date" "$TMP/fake2/"
+    rc=0; PATH="$TMP/fake2:$PATH" config "$b" curl || rc=$?; check "same second: the first to finish exits 0 (got $rc)" test "$rc" -eq 0
+    rc=0; wait "$pid" || rc=$?; check "same second: the other one exits 0 (got $rc)" test "$rc" -eq 0
+    check "same second: two archives, one of each, here and on the remote" bash -c '
+        for d in "$2" "$3"; do
+            set -- "$1" "$2" "$3" "$d"; n=0
+            for f in "$4"/hedgii_backup_20260401_020000_*.age; do age -d -i "$1" "$f" | tar -tzf - | grep -E "data/(b.txt|dir/file.txt)$"; done | sort -u | wc -l | grep -qx 2 || exit 1
+        done' _ "$KEYS/main.key" "$BACKUPS" "$REMOTE"
+    check "same second: both checksums hold" bash -c 'cd "$1" && grep _20260401_ hedgii_checksums.sha256 | sha256sum -c --quiet && [[ $(grep -c _20260401_ hedgii_checksums.sha256) -eq 2 ]]' _ "$BACKUPS"
+    # Same thing in gpg mode
+    jq --arg p "$TMP/passphrase" 'del(.settings.encryption) | .settings.encrypt_passphrase_file = $p' "$b" > "$TMP/g.json"; cp "$TMP/g.json" "$TMP/h.json"
+    PATH="$TMP/fake2:$PATH" config "$TMP/g.json" curl & pid=$!
+    rc=0; PATH="$TMP/fake2:$PATH" config "$TMP/h.json" curl || rc=$?; wait "$pid" || rc=$?
+    check "same second, gpg: both exit 0 (got $rc)" test "$rc" -eq 0
+    check "same second, gpg: two archives that decrypt" bash -c 'n=0; for f in "$2"/hedgii_backup_20260401_020000_*.gpg; do gpg --batch -q --passphrase-file "$1" -d "$f" | tar -tzf - >/dev/null && n=$((n + 1)); done; [[ $n -eq 2 ]]' _ "$TMP/passphrase" "$BACKUPS"
+
+    # One is incomplete: the retention of the other must not delete the archives they share
+    write_config tar.gz "$AGGRESSIVE | .backup_sources[0].source = \"$TMP/unmounted\""; cp "$HEDGII_CONFIG_FILE" "$a"
+    write_config tar.gz "$AGGRESSIVE"; cp "$HEDGII_CONFIG_FILE" "$b"
+    rc=0; config "$a" curl || rc=$?; check "shared backup_dir: the incomplete one exits 8 (got $rc)" test "$rc" -eq 8
+    (cd "$TMP" && find backups remote -name 'hedgii_backup_*' | sort) > "$TMP/before"; sleep 1; : > "$TMP/run.out"
+    rc=0; config "$b" curl || rc=$?; check "shared backup_dir: the complete one exits 0 (got $rc)" test "$rc" -eq 0
+    check "shared backup_dir: nothing deleted" bash -c 'cd "$1" && while read -r f; do [[ -e "$f" ]] || exit 1; done < before' _ "$TMP"
+    check "shared backup_dir: said" logged "WARN.*suspended.*$TMP/unmounted"
+    rc=0; config "$b" prune || rc=$?; check "shared backup_dir: prune by hand exits 8 (got $rc)" test "$rc" -eq 8
+    mkdir "$TMP/unmounted"; echo x > "$TMP/unmounted/x"; sleep 1
+    rc=0; config "$a" curl || rc=$?; check "shared backup_dir: complete again, exits 0 (got $rc)" test "$rc" -eq 0
+    check "shared backup_dir: retention applies again" bash -c 'cd "$1" && ! ls backups remote | grep -q _2020010' _ "$TMP"
 }
 
 # --- verify: checksum on the server, full check with the private key ---
@@ -667,7 +738,7 @@ section_verify() {
         printf '#!/bin/sh\necho "%s"\n' "$host" > "$servers/fake/hostname"; chmod +x "$servers/fake/"*
         write_config tar.gz ".settings.backup_dir = (\$tmp + \"/servers/$host-backups\") $([[ $enc == age ]] || echo "| $GPG_SETTINGS")"
         run_rc env PATH="$servers/fake:$PATH" bash "$ROOT/hedgii.sh" curl; check "same second, $enc, server '$host': curl exits 0 (got $rc)" test "$rc" -eq 0
-        run_rc hedgii verify --remote; check "same second, $enc, server '$host': verify exits 0 (got $rc)" test "$rc" -eq 0
+        run_rc env PATH="$servers/fake:$PATH" bash "$ROOT/hedgii.sh" verify --remote; check "same second, $enc, server '$host': verify exits 0 (got $rc)" test "$rc" -eq 0
     done
     check "same second, $enc: one archive per server" test "$(cd "$REMOTE" && echo hedgii_backup_20260301_020000*".$enc")" = "hedgii_backup_20260301_020000_db-2-example-org.tar.gz.$enc hedgii_backup_20260301_020000_unknown.tar.gz.$enc hedgii_backup_20260301_020000_web-1.tar.gz.$enc"
     done
@@ -834,7 +905,28 @@ check_incomplete() { # <age|gpg>
     incomplete "direct tar.gz, unreadable file" "unreadable"
     fmt=zip; prepare '.settings.staging_mode = "direct"'
     printf '#!/bin/sh\n"%s" "$@"; rc=$?\nprintf "\\tzip warning: could not open for reading: ./data/dir/file.txt\\n" >&2\n[ $rc -eq 0 ] && exit 18\nexit $rc\n' "$(command -v zip)" > "$fake/zip"; chmod +x "$fake/zip"
-    incomplete "direct zip, unreadable file" "unreadable"; fmt=tar.gz
+    incomplete "direct zip, unreadable file" "unreadable"
+    zip_says() { printf '#!/bin/sh\n"%s" "$@"; rc=$?\nprintf "%s" >&2\n[ $rc -eq 0 ] && exit 18\nexit $rc\n' "$(command -v zip)" "$1" > "$fake/zip"; chmod +x "$fake/zip"; }
+    # What zip really writes: the reason, then the name on the next line
+    prepare '.settings.staging_mode = "direct"'
+    zip_says 'zip warning: No such file or directory\\n\\tzip warning: could not open for reading: data/sess_1\\n'
+    complete "direct zip, file vanished while zip was running"
+    prepare '.settings.staging_mode = "direct"'
+    zip_says 'zip warning: No such file or directory\\n\\tzip warning: could not open for reading: data/sess_1\\nzip warning: Permission denied\\n\\tzip warning: could not open for reading: data/caf\\351.txt\\n'
+    incomplete "direct zip, one file vanished and one unreadable" "1 unreadable file"
+    check "$enc, direct zip: the log names the unreadable file, whatever its encoding" bash -c 'LC_ALL=C grep -aq "could not open for reading: data/caf" "$1"' _ "$HEDGII_LOG_FILE"
+    fmt=tar.gz
+    # An unreadable directory: rsync lists the rest (exit code 23), which must be in the archive
+    prepare '.settings.staging_mode = "direct"'
+    printf '#!/bin/sh\n"%s" "$@" || exit $?\ncase " $* " in *" --dry-run "*) echo "rsync: opendir \"/x\" failed: Permission denied (13)" >&2; exit 23 ;; esac\n' "$(command -v rsync)" > "$fake/rsync"; chmod +x "$fake/rsync"
+    incomplete "direct, unreadable directory" "$SRC"
+    check "$enc, direct, unreadable directory: the rest of the source is in the archive" bash -c 'if [[ "$1" == *.age ]]; then age -d -i "$2" "$1"; else gpg --batch -q --passphrase-file "$3" -d "$1"; fi | tar -tzf - | grep -q data/dir/file.txt' _ "$(newest "$enc")" "$KEYS/main.key" "$TMP/passphrase"
+    # Nothing to back up is not a success
+    prepare '.backup_sources_ = .backup_sources | del(.backup_sources, .custom_commands)'; incomplete "misspelled backup_sources" "nothing was collected"
+    : > "$TMP/run.out"; run_rc hedgii validate-config; check "$enc, misspelled backup_sources: validate-config warns" logged 'WARN.*[Nn]othing to back up'
+    for mode in copy direct; do
+        prepare ".settings.staging_mode = \"$mode\" | .exclusions = [\"*\"]"; incomplete "$mode, everything excluded" "$SRC"
+    done
 
     # The disk goes away between the listing and the archive: not the usual vanished log file
     prepare "$source | .settings.staging_mode = \"direct\""; mkdir "$disk"; echo x > "$disk/x"
@@ -857,6 +949,12 @@ check_incomplete() { # <age|gpg>
     local dump='.custom_commands[0].continue_on_error = true | .custom_commands[0].command = "echo half; exit 1"'
     prepare "$dump"; incomplete "failed dump" "Fake dump"
     prepare "$dump | .custom_commands[0].command = \"true\""; incomplete "empty dump" "Fake dump"
+    local ext
+    for ext in sql.gz SQL rdb tar.zst; do
+        prepare "$dump | .custom_commands[0].output_file = \"databases/dump.$ext\""; incomplete "failed dump (.$ext)" "Fake dump"
+    done
+    prepare "$dump | .custom_commands[0].output_file = \"databases/dump.sql.gz\" | .custom_commands[0].command = \"(echo half; exit 1) | gzip\""; incomplete "failed dump hidden by a pipe" "Fake dump"
+    prepare "$dump | .custom_commands[0].output_file = \"system/keys.txt\" | .custom_commands[0].command = \"yes | head -n 100000 | head -n 5\""; complete "side command cut short by head"
     prepare "$dump | .custom_commands[0].output_file = \"system/docker.txt\""; complete "failed side command"
     prepare "$dump | .custom_commands[0].output_file = \"system/list.txt\" | .custom_commands[0].require_output = true"; incomplete "failed command with require_output" "Fake dump"
     prepare "$dump | .custom_commands[0].require_output = false"; complete "failed dump declared optional"
@@ -918,6 +1016,15 @@ EOF
     check "gpg mode: verify ignores the .age archives of another server" hedgii verify --remote
     check "gpg mode: and checks its latest .gpg archive" logged "SUMMARY verify=success source=remote archive=$(basename "$archive")"
     rm "$REMOTE/hedgii_backup_29991231_000000.tar.gz.age"
+    # A .gpg archive of another server, newer and healthy, must not hide the damage of ours
+    local suffix; suffix=$(basename "$archive"); suffix="${suffix#*.}"
+    cp "$archive" "$REMOTE/hedgii_backup_29991231_000000_other.$suffix"; cp "$REMOTE/$(basename "$archive")" "$TMP/saved"; truncate -s 100 "$REMOTE/$(basename "$archive")"
+    run_rc hedgii verify --remote; check "gpg mode, shared folder: verify checks the archive of this machine (got $rc)" test "$rc" -eq 6
+    cp "$TMP/saved" "$REMOTE/$(basename "$archive")"; rm "$REMOTE"/hedgii_backup_29991231_*
+    # Archives from before the host was in the name
+    mkdir "$TMP/kept"; mv "$REMOTE"/hedgii_backup_* "$TMP/kept/"; cp "$TMP/saved" "$REMOTE/hedgii_backup_20260101_020000.$suffix"
+    check "gpg mode: verify finds archives without a host in their name" hedgii verify --remote
+    rm "$REMOTE"/hedgii_backup_*; mv "$TMP/kept/"* "$REMOTE/"
     # Transition: the server is now in age mode, no .age archive yet
     write_config tar.gz '.settings.encrypt_passphrase_file = ($tmp + "/passphrase")'
     check "age mode, no .age archive yet: verify decrypts the latest .gpg one" hedgii verify --remote

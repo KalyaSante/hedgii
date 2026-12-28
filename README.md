@@ -275,7 +275,7 @@ Execute commands to capture database dumps, system state, and more:
 - `timeout` *(integer, optional)*: Maximum execution time in seconds (default: 300)
 - `working_dir` *(string, optional)*: Directory to execute command in (default: "/tmp")
 - `continue_on_error` *(boolean, optional)*: Whether to continue backup if command fails (default: true). Older versions silently ignored an explicit `false`; it is now honored, so a failing blocking command (e.g. `mysqldump` on a server without MySQL) stops the backup with exit code 2
-- `require_output` *(boolean, optional)*: Fail the command if stdout is empty (default: true when `output_file` ends with `.sql`, `.dump` or `.archive`, otherwise false). Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
+- `require_output` *(boolean, optional)*: This output matters: fail the command if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and count a failure as an incomplete backup, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` looks like a dump or an archive (`.sql`, `.dump`, `.archive`, `.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...), otherwise false. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
 - `stderr_file` *(string, optional)*: Relative path in the archive where the command's stderr is kept
 
 **Command Examples:**
@@ -342,17 +342,22 @@ Control Hedgii's behavior and sync options:
 ```
 
 - **One remote folder per server** (`onedrive:hedgii-backups/my-server/`): `remote_keep_days` applies to every archive of the folder, whoever made
-  it. The installer sets it up for new installations.
+  it. The installer sets it up for new installations. With several configurations on a server, one folder each.
+  **Update every server before using subfolders**: until version 2.0.3, `remote_keep_days` also deletes the old archives of the subfolders, so a server
+  left on the old version, with the parent folder as its remote, would delete the archives of the others.
 - **An incomplete backup deletes nothing.** It is still made and sent, but local and remote retention are suspended, `hedgii prune` included, and the run
   ends with exit code 8, a failure ping and a warning message, because the older archives may be the only complete ones. A backup is incomplete when:
   - a source is missing, could not be copied entirely, or holds unreadable files;
-  - a source directory holds no file at all, as the mount point of an unmounted disk does. If it's normal: `"allow_empty": true` on this source;
-  - a command whose output is required failed: `.sql`, `.dump` and `.archive` files by default, see `require_output`. Other commands with
-    `continue_on_error: true` don't count.
+  - a source directory holds no file at all, as the mount point of an unmounted disk does, or every file is excluded. If it's normal: `"allow_empty": true` on this source;
+  - a command whose output is required failed: dumps and archives by default, see `require_output`. Other commands with
+    `continue_on_error: true` don't count;
+  - there is nothing to back up: `backup_sources` and `custom_commands` are empty, or misspelled.
 
   Retention applies again after a complete backup (or once with `hedgii prune --force`). Remove obsolete sources and dumps from the configuration, or it
   stays suspended; if their data only exists in old archives, copy one elsewhere first. `hedgii validate-config` lists missing and empty sources.
-  A mount point with a few files left in it is not detected.
+  A mount point with a few files left in it, or a disk mounted inside a source (`/srv/data` with the source `/srv`), is not detected: give each disk
+  its own source.
+  Configurations that share a `backup_dir` share this suspension.
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
@@ -939,7 +944,7 @@ This is the only proof that **your** private key opens **your** backups. See
 
 The archive is encrypted for your public keys plus a single-use control key, then decrypted entirely
 with that key (and listed, for TAR.GZ). Only then does it get its final name, a recorded SHA-256,
-and an upload; until that point it is a `.partial` file that nothing counts as a backup. The control
+and an upload; until that point it is a `.partial.XXXXXX` file that nothing counts as a backup. The control
 key only exists in the memory of the backup process: it is never written to disk, logged or passed as
 an argument, and disappears with the process, even with `kill -9`. If the encryption, the control or the
 upload fails, or if the run is interrupted, the exit code is not zero and no older backup is deleted.
