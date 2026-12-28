@@ -839,6 +839,191 @@ smart_upload_to_cloud() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# Extra destinations: a second copy, sent less often, that this server can't delete (S3 bucket with
+# Object Lock). Hedgii only ever writes there: it never reads, lists or deletes, and leaves no test file.
+# ---------------------------------------------------------------------------
+FAILED_DESTINATIONS=()
+HELD_ARCHIVE=""     # archive of this run that a destination did not get: local retention keeps it
+
+# A setting that is not a list counts for one, that load_destination refuses
+extra_destinations_count() {
+    jq '.settings.extra_destinations // [] | if type == "array" then length else 1 end' "$CONFIG_FILE"
+}
+
+# Reads destination number <index> into DEST_*. Fails and says why when it can't be used.
+load_destination() { # <index>
+    local problem
+    DEST_NAME=$(jq -r --argjson i "$1" '.settings.extra_destinations | arrays | .[$i] | objects | .name | strings
+        | select(test("\\A[A-Za-z0-9_-]+\\z"))' "$CONFIG_FILE") || DEST_NAME=""
+    DEST_NAME="${DEST_NAME:-extra_destinations[$1]}"
+    problem=$(jq -r --argjson i "$1" '
+        def folder: gsub("/+"; "/") | rtrimstr("/");
+        (.settings.rclone_remote // "onedrive:hedgii-backups/") as $main
+        | .settings.extra_destinations as $all
+        | if ($all | type) != "array" then "must be a list: [{...}]" else $all[$i]
+        | if type != "object" then "must be an object: {...}"
+          elif (.name | type) != "string" or (.name | test("\\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\\z") | not)
+            then "name must be made of letters, digits, - and _ (40 at most)"
+          elif .name as $n | [$all[] | objects | select(.name == $n)] | length > 1 then "the name \(.name) is used twice"
+          elif keys - ["append_only", "every_days", "name", "rclone_remote", "storage_class"] != []
+            then "unknown option: \(keys - ["append_only", "every_days", "name", "rclone_remote", "storage_class"] | join(", "))"
+          elif (.every_days | type) != "number" or .every_days < 1 or .every_days > 3650 or .every_days != (.every_days | floor)
+            then "every_days must be a whole number of days, 1 or more"
+          elif .append_only != true
+            then "append_only must be true: an ordinary second destination, that Hedgii would also purge and verify, is not supported"
+          elif (.rclone_remote | type) != "string" or (.rclone_remote | test("\\A[A-Za-z0-9_][^:\\n]*:[^\\n]*\\z") | not)
+            then "rclone_remote must look like remote:bucket/folder/"
+          elif (.rclone_remote | folder) == ($main | folder)
+            then "rclone_remote is the folder of the main destination, whose old archives are deleted"
+          elif .storage_class != null and ((.storage_class | type) != "string" or (.storage_class | test("\\A[A-Z][A-Z0-9_]*\\z") | not))
+            then "storage_class must look like GLACIER"
+          else "" end end' "$CONFIG_FILE") || problem="cannot be read"
+    if [[ -n "$problem" ]]; then
+        hedgii_log "ERROR" "Extra destination $DEST_NAME: $problem"
+        return 1
+    fi
+    { IFS= read -r DEST_REMOTE; read -r DEST_DAYS; read -r DEST_CLASS; } < <(
+        jq -r --argjson i "$1" '.settings.extra_destinations[$i] | .rclone_remote, (.every_days | floor), (.storage_class // "")' "$CONFIG_FILE")
+    if ! command -v rclone >/dev/null 2>&1; then
+        hedgii_log "ERROR" "Extra destination $DEST_NAME: rclone is not installed"
+        return 1
+    fi
+    if ! rclone_remote_exists "$DEST_REMOTE"; then
+        hedgii_log "ERROR" "Extra destination $DEST_NAME: rclone remote '${DEST_REMOTE%%:*}' not found in $(get_rclone_config)"
+        return 1
+    fi
+}
+
+# State files, one per configuration and destination: "<date> <size> <archive>" of the last send, and the
+# name of the archive that is due and not sent yet
+sent_file() { echo "$(get_backup_dir)/hedgii_sent.$(config_id).$DEST_NAME"; }
+waiting_file() { echo "$(get_backup_dir)/hedgii_waiting.$(config_id).$DEST_NAME"; }
+
+# Whole days, without the time: a run that starts a minute earlier than last week's is not early
+day_number() { # <date>
+    local seconds
+    [[ "$1" =~ ^[0-9]{4}-?[0-9]{2}-?[0-9]{2}$ ]] || return 1
+    seconds=$(date -u -d "$1" +%s 2>/dev/null) || return 1
+    echo $((seconds / 86400))
+}
+
+# Reads the last send to DEST_NAME: DEST_SENT (empty: unknown), DEST_SIZE, DEST_ARCHIVE, and DEST_LEFT, the
+# number of days until the next one. Unknown or in the future: due, a duplicate is better than a hole.
+read_last_send() {
+    local file last today
+    file=$(sent_file)
+    DEST_SENT="" DEST_SIZE="" DEST_ARCHIVE="" DEST_LEFT=0
+    [[ -f "$file" && -r "$file" ]] || return 0
+    read -r DEST_SENT DEST_SIZE DEST_ARCHIVE < "$file" || true
+    today=$(day_number "${DATE%%_*}")
+    if ! last=$(day_number "$DEST_SENT") || [[ $last -gt $today ]]; then
+        DEST_SENT=""
+        return 0
+    fi
+    DEST_LEFT=$((last + DEST_DAYS - today))
+}
+
+record_send() { # <archive>
+    local file tmp
+    file=$(sent_file)
+    tmp=$(mktemp "$file.XXXXXX") || return 1
+    if echo "$(date -d "${DATE%%_*}" +%F) $(stat -c %s "$1") $(basename "$1")" > "$tmp" && mv -fT "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+send_to_destination() { # <archive>
+    local attempt out target="$DEST_REMOTE"
+    [[ "$target" == */ || "$target" == *: ]] || target+="/"
+    # The key of a locked bucket can only write. Without the first three options rclone also reads or
+    # lists, and fails (403).
+    local -a options=(--s3-no-check-bucket --s3-no-head --no-check-dest --retries 1)
+    [[ -z "$DEST_CLASS" ]] || options+=(--s3-storage-class "$DEST_CLASS")
+    for attempt in 1 2 3; do
+        hedgii_log "INFO" "📤 Sending to $DEST_NAME, attempt $attempt/3..."
+        out=$(hedgii_rclone copyto "$1" "$target$(basename "$1")" "${options[@]}" 2>&1) && return 0
+        hedgii_log "WARN" "Attempt $attempt to $DEST_NAME failed: $out"
+        [[ $attempt -eq 3 ]] || sleep 30
+    done
+    return 1
+}
+
+# Sends <archive> to every extra destination that is due. FAILED_DESTINATIONS gets the names of those
+# that did not receive it.
+send_to_extra_destinations() { # <archive>
+    local count i file name size
+    name=$(basename "$1")
+    size=$(stat -c %s "$1")
+    count=$(extra_destinations_count) || return 1
+    # A destination removed from the configuration no longer holds an archive back
+    for file in "$(get_backup_dir)/hedgii_waiting.$(config_id)."*; do
+        [[ -e "$file" ]] || continue
+        jq -e --arg name "${file##*.}" '.settings.extra_destinations // [] | type != "array" or any(.[] | objects; .name == $name)' \
+            "$CONFIG_FILE" >/dev/null || rm -f "$file"
+    done
+    for ((i = 0; i < count; i++)); do
+        if ! load_destination "$i"; then
+            FAILED_DESTINATIONS+=("$DEST_NAME")
+            continue
+        fi
+        read_last_send
+        if [[ $DEST_LEFT -gt 0 ]]; then
+            hedgii_log "INFO" "Extra destination $DEST_NAME: next send in $DEST_LEFT day(s)"
+            continue
+        fi
+        if [[ ${#INCOMPLETE[@]} -gt 0 ]]; then
+            hedgii_log "WARN" "Extra destination $DEST_NAME: nothing sent, this backup is incomplete. It will get the next complete one"
+            continue
+        fi
+        # Before the send: "hedgii prune" must know even if this run stops here
+        echo "$name" > "$(waiting_file)" || hedgii_log "WARN" "Cannot write $(waiting_file)"
+        if send_to_destination "$1"; then
+            hedgii_log "INFO" "✅ Sent to $DEST_NAME, next send in $DEST_DAYS day(s)"
+            record_send "$1" || hedgii_log "ERROR" "Cannot write $(sent_file): the next backup will be sent to $DEST_NAME again"
+            rm -f "$(waiting_file)"
+            if [[ "$DEST_SIZE" =~ ^[1-9][0-9]{0,15}$ && $((size * 2)) -lt $DEST_SIZE ]]; then
+                hedgii_log "ERROR" "Extra destination $DEST_NAME: this archive is much smaller than the previous one ($(human_size "$size") instead of $(human_size "$DEST_SIZE")). It was sent, but check that nothing is missing from the backup"
+            fi
+        else
+            FAILED_DESTINATIONS+=("$DEST_NAME")
+            HELD_ARCHIVE="$name"
+            hedgii_log "ERROR" "Extra destination $DEST_NAME: $name could not be sent. It is kept here until a newer one gets there"
+        fi
+    done
+    return 0
+}
+
+# Is this local archive still waited for by an extra destination, of any configuration that shares backup_dir?
+is_waited_for() { # <archive name>
+    [[ "$1" == "$HELD_ARCHIVE" ]] || grep -qxF -- "$1" "$(get_backup_dir)"/hedgii_waiting.* 2>/dev/null
+}
+
+show_extra_destinations() {
+    local count i line
+    count=$(extra_destinations_count)
+    for ((i = 0; i < count; i++)); do
+        load_destination "$i" || continue
+        read_last_send
+        line="Extra destination $DEST_NAME ($DEST_REMOTE): "
+        if [[ -n "$DEST_SENT" ]]; then
+            line+="last sent $DEST_SENT ($DEST_ARCHIVE)"
+        else
+            line+="never sent"
+        fi
+        if [[ $DEST_LEFT -gt 0 ]]; then
+            hedgii_log "INFO" "$line, next send in $DEST_LEFT day(s)"
+        elif [[ $DEST_LEFT -ge -1 ]]; then
+            hedgii_log "INFO" "$line, due at the next backup"
+        else
+            hedgii_log "WARN" "$line, $((-DEST_LEFT)) days late"
+        fi
+        [[ ! -s "$(waiting_file)" ]] || hedgii_log "WARN" "Extra destination $DEST_NAME: the last send did not succeed, $(head -n1 "$(waiting_file)") is kept here"
+    done
+}
+
 # Test sync clients
 test_sync_clients() {
     hedgii_log "KAWAII" "🧪 Testing sync clients..."
@@ -883,6 +1068,16 @@ test_sync_clients() {
                 fi
                 ;;
         esac
+    done
+
+    local count i
+    count=$(extra_destinations_count)
+    for ((i = 0; i < count; i++)); do
+        if load_destination "$i"; then
+            hedgii_log "INFO" "Extra destination $DEST_NAME: not tested, a test file would stay locked there. The first backup is the test"
+        else
+            rclone_failed=1
+        fi
     done
 
     return $rclone_failed
@@ -1880,6 +2075,10 @@ prune_local() {
         [[ $count -le $keep_last ]] && continue
         age_days=$(( (now - $(stat -c %Y "$f")) / 86400 ))
         [[ $age_days -lt $keep_days ]] && continue
+        if is_waited_for "$(basename "$f")"; then
+            hedgii_log "INFO" "Kept, an extra destination did not get it: $f"
+            continue
+        fi
         if [[ "$mode" == "dry-run" ]]; then
             hedgii_log "INFO" "[dry-run] Would delete: $f"
         else
@@ -2172,8 +2371,18 @@ hedgii_curl_run() {
     size=$(du -h "$encrypted_file" | cut -f1)
     destination=$(get_sync_method 2>/dev/null) || destination="unknown"
 
+    local uploaded=""
     if smart_upload_to_cloud "$encrypted_file"; then
+        uploaded=1
         mark_uploaded "$encrypted_file"
+    fi
+    # Whatever happened to the main copy
+    send_to_extra_destinations "$encrypted_file" || FAILED_DESTINATIONS+=("extra_destinations")
+    if [[ ${#FAILED_DESTINATIONS[@]} -gt 0 ]]; then
+        hedgii_log "ERROR" "This backup was NOT sent to: ${FAILED_DESTINATIONS[*]}"
+    fi
+
+    if [[ -n "$uploaded" ]]; then
         if [[ ${#INCOMPLETE[@]} -gt 0 ]]; then
             reconcile_uploaded_markers "$(get_backup_dir)" || true
             warn_unsent_archives "$(get_backup_dir)"
@@ -2194,6 +2403,10 @@ hedgii_curl_run() {
             prune_remote || true
         fi
         duration=$((SECONDS - start_time))
+        if [[ ${#FAILED_DESTINATIONS[@]} -gt 0 ]]; then
+            hedgii_log "ERROR" "SUMMARY status=upload_failed duration=${duration}s size=$size destination=$(IFS=,; echo "${FAILED_DESTINATIONS[*]}") file=$(basename "$encrypted_file")"
+            exit $EXIT_UPLOAD_FAILED
+        fi
         hedgii_log "KAWAII" "🎉 Backup completed successfully! Your data is safe! (≧◡≦)"
         hedgii_log "INFO" "SUMMARY status=success duration=${duration}s size=$size destination=$destination file=$(basename "$encrypted_file")"
     else
@@ -2989,6 +3202,22 @@ validate_encryption() {
     warn_gpg_leftovers
 }
 
+validate_extra_destinations() {
+    local count i rc=0
+    count=$(extra_destinations_count)
+    for ((i = 0; i < count; i++)); do
+        if load_destination "$i"; then
+            hedgii_log "INFO" "📤 Extra destination $DEST_NAME: $DEST_REMOTE, every $DEST_DAYS day(s)${DEST_CLASS:+, $DEST_CLASS}"
+        else
+            rc=1
+        fi
+    done
+    if [[ $count -gt 0 && "$(get_encryption)" == "gpg" ]]; then
+        hedgii_log "WARN" "gpg mode: whoever takes this server also has the passphrase of these copies, and nobody can withdraw them before the end of their lock. The age mode avoids it"
+    fi
+    return $rc
+}
+
 cmd_validate_config() {
     hedgii_log "INFO" "🔍 Validating configuration..."
     if jq empty "$CONFIG_FILE" 2>/dev/null; then
@@ -3020,6 +3249,7 @@ cmd_validate_config() {
             fi
         done
         validate_encryption || return 1
+        validate_extra_destinations || return 1
     else
         hedgii_log "ERROR" "✗ Configuration JSON is invalid"
         return 1
@@ -3051,6 +3281,7 @@ cmd_sync_status() {
                 ;;
         esac
     done
+    show_extra_destinations
 }
 
 # Command handling with enhanced multi-sync support

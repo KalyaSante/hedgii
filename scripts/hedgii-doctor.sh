@@ -444,6 +444,19 @@ test_sync_clients() {
         doctor_log "FIX" "Install from: https://github.com/abraunegg/onedrive"
     fi
 
+    # Extra destinations: Hedgii knows their state without sending anything (a test file would stay locked)
+    if jq -e '(.settings.extra_destinations // []) != []' "$CONFIG_FILE" >/dev/null 2>&1; then
+        local line
+        while IFS= read -r line; do
+            if [[ "$line" == WARN:* || "$line" == ERROR:* ]]; then
+                doctor_log "WARN" "${line#*:}"
+                sync_issues=$((sync_issues + 1))
+            else
+                doctor_log "OK" "${line#*:}"
+            fi
+        done < <(/usr/local/bin/hedgii sync-status 2>&1 | sed -nE 's/^.*\[([A-Z]+)\] (Extra destination .*)$/\1:\2/p')
+    fi
+
     # Check current sync method
     if [[ -f "/etc/hedgii/hedgii_config.json" ]]; then
         local sync_method=$(jq -r '.settings.sync_method // "auto"' "/etc/hedgii/hedgii_config.json" 2>/dev/null)
