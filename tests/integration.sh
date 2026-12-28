@@ -288,6 +288,10 @@ for mode in copy direct; do
     sleep 1; hedgii curl || ko "$mode, trailing slash"
     bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-slash-$mode" >>"$TMP/run.out" 2>&1
     check "$mode, destination with a trailing slash: in the archive, at its place" test -f "$TMP/restore-slash-$mode/first/nested/first.txt"
+    write_config tar.gz "test:$REMOTE/" ".settings.staging_mode = \"$mode\" | .backup_sources[0].destination = \"-first\""
+    sleep 1; hedgii curl || ko "$mode, leading dash"
+    bash "$ROOT/scripts/decrypt.sh" --passphrase-file "$TMP/passphrase" "$(newest_archive tar.gz)" "$TMP/restore-dash-$mode" >>"$TMP/run.out" 2>&1
+    check "$mode, destination that looks like an option: in the archive, at its place" test -f "$TMP/restore-dash-$mode/-first/nested/first.txt"
 done
 
 # Direct mode keeps its file lists next to staging, in a shared directory: nobody else can prepare them

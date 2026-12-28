@@ -844,7 +844,7 @@ stage_direct_source() {
         }
         close($fh) or die "$out: $!";    # a full disk may only show up here
         print "$files $dropped\n";
-    ' "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items" 2>>"$LOG_FILE") || staging_full "$staging_dir"
+    ' -- "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items" 2>>"$LOG_FILE") || staging_full "$staging_dir"
     read -r files dropped <<<"$counts"
     if [[ "$dropped" -gt 0 ]]; then
         hedgii_log "ERROR" "  $dropped file name(s) with a newline skipped in $source: ZIP can't store them in direct mode, use tar.gz or copy mode"
