@@ -145,6 +145,13 @@ for fmt in tar.gz zip; do
 done
 check "direct tar.gz: name with a newline restored" test -f "$TMP/restore-intl-tar.gz/second/intl/$nl_name"
 check "direct zip: name with a newline reported as skipped" grep -q "with a newline skipped" "$TMP/run.out"
+# A name in another encoding must not make verify fail on a good archive
+mkdir -p "$TMP/latin1"; echo "latin1" > "$TMP/latin1/"$'caf\xe9.txt'
+for fmt in tar.gz zip; do
+    write_config "$fmt" "test:$REMOTE/" '.backup_sources = [{source: ($tmp + "/latin1"), destination: "latin1", description: "Latin-1 name"}]'
+    hedgii curl || ko "backup with a latin1 name ($fmt)"
+    check "$fmt, latin1 name in a UTF-8 locale: verify passes" env LANG=C.UTF-8 LC_ALL= bash "$ROOT/hedgii.sh" verify --local
+done
 rm -rf "$INTL" "$SRC2/zz"
 
 # verify streams tar.gz (no extra disk), needs the decrypted copy for zip and the download for
