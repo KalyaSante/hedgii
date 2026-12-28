@@ -705,7 +705,9 @@ source_dry_run() {
         return 1
     fi
     rmdir "$empty"
-    grep -E '^.{11}\|' <<<"$out" > "$list_file" || true
+    # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
+    # In a UTF-8 locale, grep would take the list for a binary file and stop printing it there.
+    LC_ALL=C grep -aE '^.{11}\|' <<<"$out" > "$list_file" || true
     sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.'
 }
 
@@ -1607,7 +1609,7 @@ verify_archive() {
                 hedgii_log "ERROR" "ZIP integrity test failed"
                 return 1
             fi
-            listing=$(unzip -Z1 "$work_dir/archive" | grep -v '/$' || true)
+            listing=$(unzip -Z1 "$work_dir/archive" | LC_ALL=C grep -av '/$' || true)
             unzip -p "$work_dir/archive" hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             rm -f "$work_dir/archive"
             ;;
@@ -1629,7 +1631,7 @@ verify_archive() {
             fi
             # Regular files and hard links: in direct mode tar stores the second name of a
             # hard-linked file (Maildir messages in two folders...) as an "h" entry
-            listing=$(grep '^[-h]' "$work_dir/listing" || true)
+            listing=$(LC_ALL=C grep -a '^[-h]' "$work_dir/listing" || true)
             gpg --batch --quiet --passphrase-file "$passphrase_file" --decrypt "$archive" 2>>"$LOG_FILE" \
                 | tar -xzf - -O ./hedgii_backup_report.txt > "$report_file" 2>/dev/null || true
             ;;
@@ -1644,7 +1646,7 @@ verify_archive() {
         return 1
     fi
     expected=$(sed -n 's/^Total files: *\([0-9][0-9]*\).*/\1/p' "$report_file" | head -n1)
-    actual=$(grep -c . <<<"$listing" || true)
+    actual=$(LC_ALL=C grep -ac . <<<"$listing" || true)
     # Fewer files than reported means data is missing. More is possible (zip follows symlinks).
     # In direct mode the report is written before the archive, from a listing of live files: some
     # can vanish before tar reads them (the backup log has a WARN for those), so it's a warning.
