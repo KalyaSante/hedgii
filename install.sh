@@ -19,6 +19,7 @@ CONFIG_DIR="/etc/hedgii"
 LOG_DIR="/var/log/hedgii"
 BACKUP_DIR="/var/backups/hedgii"
 SCRIPT_NAME="hedgii"
+NEW_CONFIG=false        # true when this run creates the configuration file
 
 # Default cron schedule (2 AM daily)
 DEFAULT_CRON_HOUR="2"
@@ -380,6 +381,7 @@ setup_configuration() {
 
     # Copy example config if it doesn't exist
     if [[ ! -f "$config_file" ]]; then
+        NEW_CONFIG=true
         if [[ -f "config/hedgii_config.json.example" ]]; then
             cp "config/hedgii_config.json.example" "$config_file"
             hedgii_install_log "INFO" "Created configuration file: $config_file"
@@ -435,6 +437,72 @@ EOF
     chmod 600 "$config_file"
 }
 
+# Encryption mode: asked for a new installation only. An existing configuration keeps its own
+# (gpg when it doesn't say).
+setup_encryption() {
+    local config_file="$CONFIG_DIR/hedgii_config.json" mode choice="" temp_config
+    if [[ "$NEW_CONFIG" == true ]]; then
+        hedgii_install_log "ASK" "How should your backups be encrypted?"
+        echo ""
+        echo "   1) gpg - one passphrase, stored on this server, encrypts and decrypts (default)"
+        echo "   2) age - post-quantum public key: this server can encrypt but NOT decrypt."
+        echo "            You need a key pair generated on ANOTHER machine (see the README)."
+        echo ""
+        read -r -p "🔐 Choose option (1-2) [default: 1]: " choice
+        if [[ "$choice" == "2" ]]; then
+            temp_config=$(mktemp)
+            jq '.settings.encryption = "age" | .settings.age_recipients_file = "/etc/hedgii/recipients.txt"' "$config_file" > "$temp_config"
+            cat "$temp_config" > "$config_file"
+            rm -f "$temp_config"
+        fi
+    fi
+
+    mode=$(jq -r '.settings.encryption // "gpg"' "$config_file")
+    case "$mode" in
+        gpg) setup_gpg_passphrase ;;
+        age) setup_age ;;
+        *) hedgii_install_log "ERROR" "Unknown settings.encryption '$mode' in $config_file (gpg or age)"; exit 1 ;;
+    esac
+}
+
+# age mode: pinned binary, then the public key. The private key is never asked for, and refused.
+setup_age() {
+    hedgii_install_log "INFO" "Setting up age encryption..."
+    bash scripts/install-age.sh || { hedgii_install_log "ERROR" "age could not be installed"; exit 1; }
+
+    local recipients_file line kept="" count=0
+    recipients_file=$(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_DIR/hedgii_config.json")
+    if [[ -f "$recipients_file" ]]; then
+        hedgii_install_log "INFO" "Public keys already configured: $recipients_file"
+        return 0
+    fi
+
+    hedgii_install_log "ASK" "Paste your age PUBLIC keys (age1pq1...), one per line, then an empty line"
+    echo "   Generate them on your own computer, never here:  age-keygen -pq -o hedgii.key"
+    echo "   Two keys are advised: the main one and a spare one, stored somewhere else"
+    echo ""
+    while :; do
+        read -r -p "🔑 Public key $((count + 1)) (empty to finish): " line
+        line="${line//[[:space:]]/}"
+        if [[ -z "$line" ]]; then
+            [[ $count -gt 0 ]] && break
+            hedgii_install_log "WARN" "At least one public key is needed"
+        elif [[ "${line^^}" == *AGE-SECRET-KEY* ]]; then
+            hedgii_install_log "ERROR" "This is a PRIVATE key: it must never reach this server. Nothing was saved, but consider it compromised and generate a new pair"
+        elif [[ "$line" != age1pq1* ]] || ! "$INSTALL_DIR/age" -r "$line" </dev/null >/dev/null 2>&1; then
+            hedgii_install_log "WARN" "Not a valid post-quantum public key (age1pq1..., about 1960 characters)"
+        else
+            kept+="$line"$'\n'
+            count=$((count + 1))
+        fi
+    done
+    mkdir -p "$(dirname "$recipients_file")"
+    printf '%s' "$kept" > "$recipients_file"
+    chmod 644 "$recipients_file"
+    hedgii_install_log "INFO" "$count public key(s) saved to $recipients_file"
+    [[ $count -gt 1 ]] || hedgii_install_log "WARN" "Only one public key: if its private key is lost, every backup is lost"
+}
+
 # Setup GPG passphrase
 setup_gpg_passphrase() {
     local passphrase_file="$CONFIG_DIR/gpg_passphrase"
@@ -478,8 +546,9 @@ setup_cron_job() {
     hedgii_install_log "KAWAII" "Setting up automatic daily backups..."
 
     # Ask for cron schedule
-    local cron_hour="$DEFAULT_CRON_HOUR"
-    local cron_minute="$DEFAULT_CRON_MINUTE"
+    # Not local: show_completion prints them
+    cron_hour="$DEFAULT_CRON_HOUR"
+    cron_minute="$DEFAULT_CRON_MINUTE"
 
     echo ""
     hedgii_install_log "ASK" "When would you like daily backups to run?"
@@ -503,7 +572,7 @@ setup_cron_job() {
     local verify_choice
     read -p "🔍 Add a weekly restore test (hedgii verify, Sunday 04:30)? (Y/n): " verify_choice
     if [[ ! "$verify_choice" =~ ^[Nn] ]]; then
-        verify_line="# Weekly restore test: downloads, decrypts and checks the latest backup"$'\n'
+        verify_line="# Weekly restore test: downloads, decrypts and checks the latest backup (age mode: checksum only)"$'\n'
     fi
     verify_line+="30 4 * * 0 root $INSTALL_DIR/$SCRIPT_NAME verify >> $LOG_DIR/hedgii_cron.log 2>&1"
 
@@ -593,6 +662,9 @@ test_installation() {
         # Try to validate config
         if "$INSTALL_DIR/$SCRIPT_NAME" validate-config >/dev/null 2>&1; then
             hedgii_install_log "INFO" "✓ Configuration validation passed"
+        elif [[ "$(jq -r '.settings.encryption // "gpg"' "$CONFIG_DIR/hedgii_config.json" 2>/dev/null)" == "age" ]]; then
+            hedgii_install_log "ERROR" "✗ Configuration refused, backups will NOT run:"
+            "$INSTALL_DIR/$SCRIPT_NAME" validate-config 2>&1 | grep -F '[ERROR]' || true
         else
             hedgii_install_log "WARN" "⚠ Configuration validation failed (you may need to configure rclone)"
         fi
@@ -610,6 +682,9 @@ test_installation() {
     # Test dependencies with fallback checks
     local deps=("jq" "gpg" "rsync" "zip" "rclone")
     local missing_deps=()
+    if [[ "$(jq -r '.settings.encryption // "gpg"' "$CONFIG_DIR/hedgii_config.json" 2>/dev/null)" == "age" ]]; then
+        deps=("jq" "age" "age-keygen" "rsync" "zip" "rclone")
+    fi
 
     for dep in "${deps[@]}"; do
         if command -v "$dep" >/dev/null 2>&1; then
@@ -628,6 +703,7 @@ test_installation() {
             case "$dep" in
                 "jq") hedgii_install_log "INFO" "  - jq: sudo apt-get install jq (or download from https://github.com/stedolan/jq/releases)" ;;
                 "gpg") hedgii_install_log "INFO" "  - gpg: sudo apt-get install gpg gnupg" ;;
+                "age"|"age-keygen") hedgii_install_log "INFO" "  - $dep: sudo bash scripts/install-age.sh" ;;
                 "rsync") hedgii_install_log "INFO" "  - rsync: sudo apt-get install rsync" ;;
                 "zip") hedgii_install_log "INFO" "  - zip: sudo apt-get install zip" ;;
                 "rclone") hedgii_install_log "INFO" "  - rclone: curl https://rclone.org/install.sh | sudo bash" ;;
@@ -696,7 +772,7 @@ main() {
     create_directories
     install_hedgii_script
     setup_configuration
-    setup_gpg_passphrase
+    setup_encryption
     setup_cron_job
     setup_log_rotation
     setup_aliases

@@ -61,6 +61,52 @@ check_system_info() {
     echo ""
 }
 
+encryption_mode() {
+    jq -r '.settings.encryption // "gpg"' "$CONFIG_FILE" 2>/dev/null || echo "gpg"
+}
+
+# age mode: public keys here, private keys anywhere but here
+check_age_encryption() {
+    [[ "$(encryption_mode)" == "gpg" ]] && return 0
+    doctor_log "KAWAII" "Checking age Encryption..."
+    local issues=0 output hedgii_cmd line dir file
+
+    # Same checks as a backup: age version, public key file
+    hedgii_cmd="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../hedgii.sh"
+    [[ -f "$hedgii_cmd" ]] || hedgii_cmd="/usr/local/bin/hedgii"
+    if output=$(HEDGII_CONFIG_FILE="$CONFIG_FILE" bash "$hedgii_cmd" validate-config 2>&1); then
+        doctor_log "OK" "$(grep -o 'age encryption for .*' <<<"$output" || echo "age encryption settings are valid")"
+        while IFS= read -r line; do
+            doctor_log "WARN" "${line#*\[WARN\] }"
+        done < <(grep -F '[WARN]' <<<"$output" || true)
+    else
+        doctor_log "FAIL" "age encryption is not usable: $(grep -F '[ERROR]' <<<"$output" | tail -n1 | sed 's/.*\[ERROR\] //')"
+        doctor_log "FIX" "See: sudo hedgii validate-config"
+        issues=$((issues + 1))
+    fi
+
+    # A private key in the configuration directories ruins the whole point
+    for dir in "$(dirname "$CONFIG_FILE")" "$(dirname "$(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_FILE")")"; do
+        while IFS= read -r file; do
+            doctor_log "FAIL" "PRIVATE key on this machine: $file"
+            doctor_log "FIX" "Move it off this server, then replace the key pair: consider this one compromised"
+            issues=$((issues + 1))
+        done < <(find "$dir" -maxdepth 1 -type f -size -64k -exec grep -lia 'AGE-SECRET-KEY-' {} + 2>/dev/null || true)
+        [[ "$dir" != "$(dirname "$(jq -r '.settings.age_recipients_file // "/etc/hedgii/recipients.txt"' "$CONFIG_FILE")")" ]] || break
+    done
+
+    # The old passphrase still opens the .gpg archives: it should go away with the last of them
+    local backup_dir passphrase_file
+    backup_dir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$CONFIG_FILE")
+    passphrase_file=$(jq -r '.settings.encrypt_passphrase_file // "/etc/hedgii/gpg_passphrase"' "$CONFIG_FILE")
+    if compgen -G "$passphrase_file*" >/dev/null && ! compgen -G "$backup_dir/hedgii_backup_*.gpg" >/dev/null; then
+        doctor_log "INFO" "Old GPG passphrase still here, but no local .gpg archive: once the remote has none left either, remove $passphrase_file*"
+    fi
+
+    echo ""
+    return $issues
+}
+
 # Check Hedgii installation
 check_hedgii_installation() {
     doctor_log "KAWAII" "Checking Hedgii Installation..."
@@ -113,8 +159,10 @@ check_hedgii_installation() {
             issues=$((issues + 1))
         fi
         
-        # Check GPG passphrase
-        if [[ -f "/etc/hedgii/gpg_passphrase" ]]; then
+        # Check GPG passphrase (gpg mode only, see check_age_encryption for the other one)
+        if [[ "$(encryption_mode)" != "gpg" ]]; then
+            :
+        elif [[ -f "/etc/hedgii/gpg_passphrase" ]]; then
             doctor_log "OK" "GPG passphrase file exists"
             
             local perms=$(stat -c %a /etc/hedgii/gpg_passphrase 2>/dev/null)
@@ -144,6 +192,7 @@ check_dependencies() {
     doctor_log "KAWAII" "Checking Dependencies..."
     
     local deps=("jq" "gpg" "rsync" "rclone" "cron")
+    [[ "$(encryption_mode)" == "gpg" ]] || deps=("jq" "rsync" "rclone" "cron")
     local missing_deps=()
     
     for dep in "${deps[@]}"; do
@@ -271,11 +320,11 @@ check_disk_space() {
         fi
     done
 
-    local cfg="/etc/hedgii/hedgii_config.json"
+    local cfg="$CONFIG_FILE"
     if [[ -f "$cfg" ]] && command -v jq >/dev/null 2>&1; then
         local bdir=$(jq -r '.settings.backup_dir // "/var/backups/hedgii"' "$cfg" 2>/dev/null)
         local f
-        for f in "$bdir"/hedgii_backup_*.gpg; do
+        for f in "$bdir"/hedgii_backup_*.gpg "$bdir"/hedgii_backup_*.age; do
             [[ -f "$f" ]] || continue
             if [[ ! -f "$f.uploaded" ]]; then
                 doctor_log "WARN" "Archive never uploaded (never auto-deleted): $f"
@@ -485,6 +534,8 @@ main() {
     local total_issues=0
 
     check_hedgii_installation || total_issues=$((total_issues + $?))
+
+    check_age_encryption || total_issues=$((total_issues + $?))
 
     check_dependencies || total_issues=$((total_issues + $?))
 

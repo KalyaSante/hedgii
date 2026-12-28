@@ -284,7 +284,15 @@ EOF
     echo ""
     if [[ "$REMOVE_BACKUPS" == false ]]; then
         echo "💾 Your encrypted backup files are still safe at: $BACKUP_DIR"
-        echo "🔐 Don't forget your GPG passphrase to decrypt them!"
+        if compgen -G "$BACKUP_DIR/hedgii_backup_*.age" >/dev/null; then
+            echo "🔐 .age archives need your age private key, which was never on this server"
+            echo "   .gpg archives, if any, need the GPG passphrase"
+        else
+            echo "🔐 Don't forget your GPG passphrase to decrypt them!"
+        fi
+    fi
+    if [[ -x "$INSTALL_DIR/age" ]]; then
+        echo "🔧 $INSTALL_DIR/age and age-keygen were left in place (remove them if nothing else uses age)"
     fi
     echo ""
     echo "🦔 To reinstall Hedgii in the future:"
