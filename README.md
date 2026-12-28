@@ -275,7 +275,7 @@ Execute commands to capture database dumps, system state, and more:
 - `timeout` *(integer, optional)*: Maximum execution time in seconds (default: 300)
 - `working_dir` *(string, optional)*: Directory to execute command in (default: "/tmp")
 - `continue_on_error` *(boolean, optional)*: Whether to continue backup if command fails (default: true). Older versions silently ignored an explicit `false`; it is now honored, so a failing blocking command (e.g. `mysqldump` on a server without MySQL) stops the backup with exit code 2
-- `require_output` *(boolean, optional)*: This output matters: fail the command if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and count a failure as an incomplete backup, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` looks like a dump or an archive (`.sql`, `.dump`, `.archive`, `.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...), otherwise false. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
+- `require_output` *(boolean, optional)*: This output matters: the command fails if stdout is empty or if any part of a pipe fails (`mysqldump | gzip`), and a failure makes the backup incomplete, which suspends [retention](#-retention---backup-retention). Default: true when `output_file` ends with `.sql`, `.dump` or `.archive`. Other dumps and archives (`.rdb`, `.bson`, `.ldif`, `.sqlite`, `.db`, `.tar`, `.tgz`, `.zip`, `.gz`, `.zst`, `.xz`, `.bz2`...) work the same way, except that an empty output makes the backup incomplete without failing the command. `false` turns all of this off. Only stdout is written to `output_file`; stderr is logged (last 20 lines) and never mixed into the dump
 - `stderr_file` *(string, optional)*: Relative path in the archive where the command's stderr is kept
 
 **Command Examples:**
@@ -1043,7 +1043,7 @@ through the notifications, and it exits 6 on failure. The installer offers a wee
 (`/etc/cron.d/hedgii-backup`). With the OneDrive client (upload-only), it checks the local archive.
 
 **age mode**: the server can't decrypt, so `hedgii verify` compares the archive with the SHA-256 recorded when it was created and
-fully decrypted (`hedgii_checksums.sha256` in `backup_dir`, kept after the local archive is pruned). By default it checks the last archive
+fully decrypted (`hedgii_checksums.*.sha256` in `backup_dir`, kept after the local archive is pruned). By default it checks the last archive
 made by **this** machine, and fails when it is not on the remote. The remote archive is read as a stream,
 without using disk space. This proves that the archive is intact, **not** that your private key opens it: run the full check
 now and then from a trusted Linux machine (or WSL), with `jq`, `rclone` and age installed. It only needs a small configuration file:
@@ -1092,7 +1092,7 @@ sudo bash scripts/install-age.sh
 ```
 
 **❌ "No checksum recorded here for ..."** (`verify`, age mode)
-The archive was made by another machine, or `hedgii_checksums.sha256` was lost. Run the full check
+The archive was made by another machine, or `hedgii_checksums.*.sha256` was lost. Run the full check
 from a trusted machine: `hedgii verify --identity hedgii.key --archive NAME`.
 
 **❌ "Custom command timeout"**

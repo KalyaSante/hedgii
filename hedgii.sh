@@ -251,11 +251,16 @@ archive_host() {
     echo "${host:-unknown}"
 }
 
+# Short id of this configuration: several ones may share backup_dir, each has its own state files there
+config_id() {
+    printf '%s' "$(realpath -m "$CONFIG_FILE")" | sha256sum | cut -c1-8
+}
+
 # ---- Checksums of the age archives ----
 # Without the private key, this is how the server recognizes its archives later (hedgii verify).
 # One line per archive in sha256sum format, kept after retention removed the local copy.
 checksums_file() {
-    echo "$(get_backup_dir)/hedgii_checksums.sha256"
+    echo "$(get_backup_dir)/hedgii_checksums.$(config_id).sha256"
 }
 
 file_sha256() { # <file>, or stdin
@@ -267,23 +272,26 @@ file_sha256() { # <file>, or stdin
 }
 
 # Written to a new file then renamed: a full disk can't damage the existing one
-record_checksum() ( # <archive name> <sha256>
+record_checksum() { # <archive name> <sha256>
+    local file tmp
     file=$(checksums_file)
-    # One writer at a time (two configurations can share this file): the directory is the lock
-    exec 6< "$(dirname "$file")" && flock -w 30 6 || return 1
     tmp=$(mktemp "$file.XXXXXX") || return 1
-    if { [[ ! -e "$file" ]] || cat "$file" > "$tmp"; } && printf '%s  %s\n' "$2" "$1" >> "$tmp" && mv -f "$tmp" "$file"; then
+    if { [[ ! -e "$file" ]] || cat "$file" > "$tmp"; } && printf '%s  %s\n' "$2" "$1" >> "$tmp" && mv -f "$tmp" "$file" && [[ -f "$file" ]]; then
         return 0
     fi
     rm -f "$tmp"
     return 1
-)
+}
 
+# Looked for in the files of every configuration: this one may have been renamed or moved
 recorded_checksum() { # <archive name>
+    local -a files=()
     local file
-    file=$(checksums_file)
-    [[ -r "$file" ]] || return 0
-    NAME="$1" awk '$2 == ENVIRON["NAME"] { sum = $1 } END { print sum }' "$file"
+    for file in "$(get_backup_dir)"/hedgii_checksums.*.sha256; do
+        [[ -f "$file" && -r "$file" ]] && files+=("$file")
+    done
+    [[ ${#files[@]} -gt 0 ]] || return 0
+    NAME="$1" awk '$2 == ENVIRON["NAME"] { sum = $1 } END { print sum }' "${files[@]}"
 }
 
 # Check dependencies. $1 = "verify": in age mode, only what every archive type needs.
@@ -919,7 +927,7 @@ start_run_record() {
     prefix="$(get_backup_dir)/hedgii_run.$(archive_host)"
     mkdir -p "$(get_backup_dir)"
     clean_dead_runs "$prefix"
-    if ! RUN_RECORD=$(mktemp "$prefix.XXXXXX") || ! exec 8>>"$RUN_RECORD" || ! flock -w 10 8; then
+    if ! RUN_RECORD=$(mktemp "$prefix.XXXXXX") || ! exec 8>>"$RUN_RECORD" || ! flock -w 10 8 2>/dev/null; then
         hedgii_log "WARN" "Cannot write or lock $prefix.*: if this run is killed, its staging directory will stay"
     fi
 }
@@ -929,7 +937,7 @@ clean_dead_runs() { # <prefix of the records>
     for record in "$1".??????; do
         [[ -f "$record" && -O "$record" ]] || continue
         (
-            flock -n 7 || exit 0    # alive
+            flock -n 7 2>/dev/null || exit 0    # alive (or no usable lock here: leave everything)
             { IFS= read -r staging; IFS= read -r partial; } < "$record" || true
             if [[ -z "$staging" ]]; then
                 # Killed before writing it, or being created right now
@@ -944,7 +952,7 @@ clean_dead_runs() { # <prefix of the records>
                 rm -f "$partial"
             fi
             rm -f "$record"
-        ) 7< "$record"
+        ) 7>> "$record"    # opened for writing: NFS refuses an exclusive lock otherwise
     done
 }
 
@@ -1211,11 +1219,12 @@ execute_command_with_timeout() {
     local output_file="$4"
     local require_output="${5:-false}"
     local stderr_file="${6:-}"
+    local matters="${7:-$require_output}"
 
     # When the output matters, a failure hidden by a pipe counts (mysqldump | gzip). Not for the others:
     # "... | head" makes the first command fail.
     local pipefail=""
-    [[ "$require_output" != "true" ]] || pipefail="set -o pipefail"
+    [[ "$matters" != "true" ]] || pipefail="set -o pipefail"
 
     # Create a temporary script for the command
     local temp_script temp_stderr
@@ -1301,12 +1310,19 @@ execute_custom_commands() {
         local continue_on_error=$(jq -r ".custom_commands[$i] | if has(\"continue_on_error\") then .continue_on_error else true end" "$CONFIG_FILE")
 
         local default_require="false"
-        # Database dumps and archives, compressed or not
-        case "${output_file,,}" in
-            *.sql|*.dump|*.archive|*.rdb|*.bson|*.ldif|*.sqlite|*.sqlite3|*.db) default_require="true" ;;
-            *.tar|*.tgz|*.zip|*.7z|*.gz|*.zst|*.xz|*.bz2|*.lz4) default_require="true" ;;
+        case "$output_file" in
+            *.sql|*.dump|*.archive) default_require="true" ;;
         esac
         local require_output=$(jq -r --arg d "$default_require" ".custom_commands[$i] | if has(\"require_output\") then .require_output else \$d end" "$CONFIG_FILE")
+        # Does the backup lack something when this command fails? Yes for dumps and archives, compressed
+        # or not. For the types added here, an empty output is not a failure of the command, as before.
+        local matters="$require_output"
+        if [[ "$(jq -r ".custom_commands[$i] | has(\"require_output\")" "$CONFIG_FILE")" != "true" ]]; then
+            case "${output_file,,}" in
+                *.sql|*.dump|*.archive|*.rdb|*.bson|*.ldif|*.sqlite|*.sqlite3|*.db) matters="true" ;;
+                *.tar|*.tgz|*.zip|*.7z|*.gz|*.zst|*.xz|*.bz2|*.lz4) matters="true" ;;
+            esac
+        fi
         local stderr_file=$(jq -r ".custom_commands[$i].stderr_file // empty" "$CONFIG_FILE")
         [[ -n "$stderr_file" ]] && stderr_file="$staging_dir/$stderr_file"
 
@@ -1324,14 +1340,17 @@ execute_custom_commands() {
         local full_output_path="$staging_dir/$output_file"
 
         # Execute command with timeout
-        if execute_command_with_timeout "$command" "$working_dir" "$timeout" "$full_output_path" "$require_output" "$stderr_file"; then
+        if execute_command_with_timeout "$command" "$working_dir" "$timeout" "$full_output_path" "$require_output" "$stderr_file" "$matters"; then
             hedgii_log "INFO" "  ✓ Command successful"
             success_count=$((success_count + 1))
+            if [[ "$matters" == "true" && ! -s "$full_output_path" ]]; then
+                INCOMPLETE+=("empty output: $description (if it's normal: \"require_output\": false)")
+            fi
         else
             hedgii_log "ERROR" "  ✗ Command failed"
             failed_count=$((failed_count + 1))
             # Database dumps by default (see require_output). Other commands may fail without consequence.
-            [[ "$require_output" != "true" ]] || INCOMPLETE+=("failed command: $description")
+            [[ "$matters" != "true" ]] || INCOMPLETE+=("failed command: $description")
 
             if [[ "$continue_on_error" == "false" ]]; then
                 hedgii_log "ERROR" "Stopping execution due to failed command"
@@ -1350,7 +1369,7 @@ execute_custom_commands() {
 # maybe the only complete ones: retention is suspended, by hand too, until a complete backup.
 INCOMPLETE=()
 suspension_file() { # one per configuration: they can share backup_dir
-    echo "$(get_backup_dir)/hedgii_retention_suspended.$(realpath -m "$CONFIG_FILE" | sha256sum | cut -c1-8)"
+    echo "$(get_backup_dir)/hedgii_retention_suspended.$(config_id)"
 }
 
 # Prints why retention is suspended, by any configuration that uses this backup_dir. Fails when it isn't.

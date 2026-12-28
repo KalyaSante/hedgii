@@ -63,6 +63,7 @@ cat "$KEYS/main.pub" "$KEYS/spare.pub" > "$TMP/recipients.txt"
 
 export HEDGII_CONFIG_FILE="$TMP/config.json"
 export HEDGII_LOG_FILE="$TMP/hedgii.log"
+LEDGER="$BACKUPS/hedgii_checksums.$(realpath -m "$HEDGII_CONFIG_FILE" | tr -d '\n' | sha256sum | cut -c1-8).sha256"   # checksums of the age archives
 export HEDGII_LOCK_FILE="$TMP/hedgii.lock"
 
 # write_config <format> [extra jq filter]: age mode by default
@@ -400,11 +401,11 @@ EOF
     rc=0; PATH="$fake:$PATH" bash "$ROOT/hedgii.sh" curl >>"$TMP/run.out" 2>&1 || rc=$?
     check "checksum failure: curl exits 3 (got $rc)" test "$rc" -eq 3
     check "checksum failure: nothing kept" unchanged
-    rm -f "$fake/"* "$BACKUPS/hedgii_checksums.sha256"; mkdir "$BACKUPS/hedgii_checksums.sha256"; snapshot
+    rm -f "$fake/"* "$LEDGER"; mkdir "$LEDGER"; snapshot
     run_rc hedgii curl
     check "checksums file not writable: curl exits 3 (got $rc)" test "$rc" -eq 3
     check "checksums file not writable: nothing kept" unchanged
-    rmdir "$BACKUPS/hedgii_checksums.sha256"
+    rmdir "$LEDGER"
 }
 
 # --- Disk full while encrypting ---
@@ -635,7 +636,7 @@ section_parallel() {
         rc=0; wait "$pid" || rc=$?; check "parallel, first one $step: the first run exits 0 (got $rc)" test "$rc" -eq 0
         rc=0; find "$BACKUPS" -name '*.age' -newer "$b" | while read -r f; do age -d -i "$KEYS/main.key" "$f" | tar -tzf - ; done > "$TMP/both" || rc=$?
         check "parallel, first one $step: dump and source of the first, source of the second" test "$(grep -c 'databases/dump.sql$' "$TMP/both")" -eq 2 -a "$(grep -c 'data/dir/file.txt$' "$TMP/both")" -eq 1 -a "$(grep -c 'data/b.txt$' "$TMP/both")" -eq 1
-        check "parallel, first one $step: both checksums recorded" bash -c 'cd "$1" && for f in $(find . -name "*.age" -newer "$2" -printf "%f\n"); do grep -qF "$f" hedgii_checksums.sha256 || exit 1; done' _ "$BACKUPS" "$b"
+        check "parallel, first one $step: both checksums recorded" bash -c 'cd "$1" && for f in $(find . -name "*.age" -newer "$2" -printf "%f\n"); do cat hedgii_checksums.*.sha256 | grep -qF "$f" || exit 1; done' _ "$BACKUPS" "$b"
         check "parallel, first one $step: no staging left" no_staging
         check "parallel, first one $step: no work file left" test -z "$(find "$BACKUPS" -name '*.partial*' -o -name 'hedgii_run.*')"
         sleep 1
@@ -652,13 +653,28 @@ section_parallel() {
             set -- "$1" "$2" "$3" "$d"; n=0
             for f in "$4"/hedgii_backup_20260401_020000_*.age; do age -d -i "$1" "$f" | tar -tzf - | grep -E "data/(b.txt|dir/file.txt)$"; done | sort -u | wc -l | grep -qx 2 || exit 1
         done' _ "$KEYS/main.key" "$BACKUPS" "$REMOTE"
-    check "same second: both checksums hold" bash -c 'cd "$1" && grep _20260401_ hedgii_checksums.sha256 | sha256sum -c --quiet && [[ $(grep -c _20260401_ hedgii_checksums.sha256) -eq 2 ]]' _ "$BACKUPS"
+    check "same second: both checksums hold" bash -c 'cd "$1" && cat hedgii_checksums.*.sha256 | grep _20260401_ | sha256sum -c --quiet && [[ $(cat hedgii_checksums.*.sha256 | grep -c _20260401_) -eq 2 ]]' _ "$BACKUPS"
     # Same thing in gpg mode
     jq --arg p "$TMP/passphrase" 'del(.settings.encryption) | .settings.encrypt_passphrase_file = $p' "$b" > "$TMP/g.json"; cp "$TMP/g.json" "$TMP/h.json"
     PATH="$TMP/fake2:$PATH" config "$TMP/g.json" curl & pid=$!
     rc=0; PATH="$TMP/fake2:$PATH" config "$TMP/h.json" curl || rc=$?; wait "$pid" || rc=$?
     check "same second, gpg: both exit 0 (got $rc)" test "$rc" -eq 0
     check "same second, gpg: two archives that decrypt" bash -c 'n=0; for f in "$2"/hedgii_backup_20260401_020000_*.gpg; do gpg --batch -q --passphrase-file "$1" -d "$f" | tar -tzf - >/dev/null && n=$((n + 1)); done; [[ $n -eq 2 ]]' _ "$TMP/passphrase" "$BACKUPS"
+
+    # Each has its own remote: verify looks for its own last archive
+    mkdir -p "$TMP/remote-b"
+    write_config tar.gz '.retention = {local_keep_last: 99}'; cp "$HEDGII_CONFIG_FILE" "$a"
+    write_config tar.gz ".retention = {local_keep_last: 99} | .settings.rclone_remote = \"test:$TMP/remote-b/\""; cp "$HEDGII_CONFIG_FILE" "$b"
+    config "$a" curl; sleep 1; config "$b" curl
+    rc=0; config "$a" verify --remote || rc=$?; check "separate remotes: verify of the first exits 0 (got $rc)" test "$rc" -eq 0
+    rc=0; config "$b" verify --remote || rc=$?; check "separate remotes: verify of the second exits 0 (got $rc)" test "$rc" -eq 0
+    # Moved configuration file: the checksums are still found
+    mv "$a" "$TMP/moved.json"; : > "$TMP/run.out"
+    rc=0; config "$TMP/moved.json" verify --local || rc=$?; check "configuration file renamed: verify exits 0 (got $rc)" test "$rc" -eq 0
+    # No usable lock (some network filesystems): backups are made all the same
+    printf '#!/bin/sh\ncase "$*" in "-n 9") exit 0 ;; esac\necho "flock: Bad file descriptor" >&2; exit 71\n' > "$fake/flock"; chmod +x "$fake/flock"; rm -f "$fake/age" "$fake/date"; sleep 1
+    rc=0; PATH="$fake:$PATH" config "$b" curl || rc=$?; check "flock not supported in backup_dir: curl exits 0 (got $rc)" test "$rc" -eq 0
+    rm -f "$fake/flock" "$BACKUPS"/hedgii_run.*
 
     # One is incomplete: the retention of the other must not delete the archives they share
     write_config tar.gz "$AGGRESSIVE | .backup_sources[0].source = \"$TMP/unmounted\""; cp "$HEDGII_CONFIG_FILE" "$a"
@@ -681,7 +697,7 @@ section_verify() {
     for fmt in tar.gz zip; do
         write_config "$fmt"; hedgii curl || ko "backup for verify ($fmt)"
         archive=$(newest "$fmt.age"); name=$(basename "$archive")
-        check "$fmt: checksums file usable with sha256sum -c" bash -c 'cd "$1" && sha256sum -c --quiet --ignore-missing hedgii_checksums.sha256' _ "$BACKUPS"
+        check "$fmt: checksums file usable with sha256sum -c" bash -c 'cd "$1" && sha256sum -c --quiet --ignore-missing hedgii_checksums.*.sha256' _ "$BACKUPS"
         : > "$TMP/run.out"
         check "$fmt: verify --local" hedgii verify --local --archive "$name"
         check "$fmt: verify says it did not decrypt" logged 'Not decrypted'
@@ -723,7 +739,7 @@ section_verify() {
     check "newest archive found locally" hedgii verify --local
     check "verify leaves no temp dir" no_staging
     # Remote folder shared with another server: check the latest archive of this one
-    local foreign mine; mine=$(tail -n1 "$BACKUPS/hedgii_checksums.sha256" | cut -d' ' -f3)
+    local foreign mine; mine=$(tail -n1 "$LEDGER" | cut -d' ' -f3)
     foreign="hedgii_backup_29991231_000000_other.${mine#*.}"
     cp "$REMOTE/$mine" "$REMOTE/$foreign"; : > "$TMP/run.out"
     check "shared remote: verify checks the latest archive of this machine" hedgii verify --remote
@@ -755,13 +771,13 @@ section_verify() {
     check "verify --remote --identity checks the free space: exits 7 (got $rc)" test "$rc" -eq 7
     # Without a recorded checksum, nothing can be claimed
     write_config zip
-    mv "$BACKUPS/hedgii_checksums.sha256" "$TMP/ledger"
+    mv "$LEDGER" "$TMP/ledger"
     : > "$TMP/run.out"
     run_rc hedgii verify --remote
     check "no recorded checksum: exits 6 (got $rc)" test "$rc" -eq 6
     check "no recorded checksum: points to --identity" logged 'identity'
     check "no recorded checksum: --identity still works" hedgii verify --remote --identity "$KEYS/main.key"
-    mv "$TMP/ledger" "$BACKUPS/hedgii_checksums.sha256"
+    mv "$TMP/ledger" "$LEDGER"
     # The checksum outlives the local archive
     name=$(basename "$(newest)"); rm -f "$(newest)"
     check "verify --remote after the local archive is gone" hedgii verify --remote --archive "$name"
@@ -821,9 +837,9 @@ retention_fixtures() {
             cp -p "$BACKUPS/$f" "$REMOTE/$f"; [[ $i -ne 4 ]] || rm "$REMOTE/$f"
         done
         echo "not an archive" > "$BACKUPS/hedgii_backup_20260101_020000.tar.gz.age.partial"
-        echo "abc  hedgii_backup_20260101_020000.tar.gz.age" > "$BACKUPS/hedgii_checksums.sha256"
+        echo "abc  hedgii_backup_20260101_020000.tar.gz.age" > "$LEDGER"
         echo "mine" > "$BACKUPS/notes.age"; echo "mine" > "$REMOTE/notes.age"
-        touch -d '30 days ago' "$BACKUPS/"{hedgii_checksums.sha256,notes.age} "$REMOTE/notes.age"
+        touch -d '30 days ago' "$LEDGER" "$BACKUPS/notes.age" "$REMOTE/notes.age"
     }
     days() { find "$1" -maxdepth 1 -name 'hedgii_backup_*' ! -name '*.uploaded' ! -name '*.partial' -printf '%f\n' | sed 's/hedgii_backup_2026010\(.\)_.*/\1/' | sort | tr -d '\n'; }
 }
@@ -841,7 +857,7 @@ section_retention() {
         check "$enc config: keeps the 3 newest of both formats + the unsent one (kept $(days "$BACKUPS"))" test "$(days "$BACKUPS")" = 4678
         check "$enc config: markers follow their archives" test "$(find "$BACKUPS" -name '*.uploaded' | wc -l)" -eq 3
         check "$enc config: remote untouched when remote_keep_days is 0" test "$(days "$REMOTE")" = 1235678
-        check "$enc config: checksums and foreign files kept" test -f "$BACKUPS/hedgii_checksums.sha256" -a -f "$BACKUPS/notes.age"
+        check "$enc config: checksums and foreign files kept" test -f "$LEDGER" -a -f "$BACKUPS/notes.age"
         fixtures; write_config tar.gz "$extra | .retention = {local_keep_last: 1, local_keep_days: 15, remote_keep_days: 15}"
         run_rc hedgii prune
         check "$enc config: local_keep_days protects recent archives of both formats (kept $(days "$BACKUPS"))" test "$(days "$BACKUPS")" = 4678
@@ -954,6 +970,10 @@ check_incomplete() { # <age|gpg>
         prepare "$dump | .custom_commands[0].output_file = \"databases/dump.$ext\""; incomplete "failed dump (.$ext)" "Fake dump"
     done
     prepare "$dump | .custom_commands[0].output_file = \"databases/dump.sql.gz\" | .custom_commands[0].command = \"(echo half; exit 1) | gzip\""; incomplete "failed dump hidden by a pipe" "Fake dump"
+    # An empty .tar.gz used to be accepted, even from a blocking command: it must not stop the backup now
+    local silent='.custom_commands[0].command = "true" | .custom_commands[0].output_file = "files.tar.gz" | .custom_commands[0].continue_on_error = false'
+    prepare "$silent"; incomplete "blocking command with an empty .tar.gz" "Fake dump"
+    prepare "$silent | .custom_commands[0].require_output = false"; complete "the same, declared optional"
     prepare "$dump | .custom_commands[0].output_file = \"system/keys.txt\" | .custom_commands[0].command = \"yes | head -n 100000 | head -n 5\""; complete "side command cut short by head"
     prepare "$dump | .custom_commands[0].output_file = \"system/docker.txt\""; complete "failed side command"
     prepare "$dump | .custom_commands[0].output_file = \"system/list.txt\" | .custom_commands[0].require_output = true"; incomplete "failed command with require_output" "Fake dump"
@@ -1010,7 +1030,7 @@ EOF
         sleep 1
     done; done
     check "gpg mode never calls age" test ! -e "$TMP/age.calls"
-    check "gpg mode writes no checksums file" test ! -e "$BACKUPS/hedgii_checksums.sha256"
+    check "gpg mode writes no checksums file" test ! -e "$LEDGER"
     # Another server, already in age mode, shares the remote folder: verify still checks a .gpg archive
     cp "$TMP/passphrase" "$REMOTE/hedgii_backup_29991231_000000.tar.gz.age"; : > "$TMP/run.out"
     check "gpg mode: verify ignores the .age archives of another server" hedgii verify --remote
