@@ -705,7 +705,7 @@ build_rsync_excludes() {
 source_dry_run() {
     local source="$1" index="$2" list_file="${3:-/dev/null}" empty out
     build_rsync_excludes "$index"
-    empty=$(mktemp -d)
+    empty=$(mktemp -d) && [[ -d "$empty" ]] || return 4    # never compared with "/"
     if ! out=$(LC_ALL=C rsync -a -8 --dry-run --stats --out-format='%i|%n' \
         ${RSYNC_EXCLUDES[@]+"${RSYNC_EXCLUDES[@]}"} "$source/" "$empty/" 2>>"$LOG_FILE"); then
         rmdir "$empty"
