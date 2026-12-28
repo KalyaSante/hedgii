@@ -35,6 +35,8 @@ jobs:
         run: bash tests/integration.sh
       - name: age mode failure and safety tests
         run: bash tests/age.sh
+      - name: Extra destinations tests (locked bucket played by a local server)
+        run: bash tests/destinations.sh
       - name: Installer tests (isolated copy of the system)
         run: sudo bash tests/install.sh
 
