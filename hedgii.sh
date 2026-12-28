@@ -450,8 +450,11 @@ migrate_rclone_config() {
 
 # Exact remote name match (no substring / regex matching)
 rclone_remote_exists() {
-    local remote_name="${1%%:*}"
-    hedgii_rclone listremotes 2>/dev/null | grep -Fxq "${remote_name}:"
+    local remote_name="${1%%:*}" remotes
+    # Not "| grep -q": it stops at the first match, and rclone, killed while writing the next remote, made
+    # the whole pipe fail
+    remotes=$(hedgii_rclone listremotes 2>/dev/null) || return 1
+    grep -Fxq -- "${remote_name}:" <<<"$remotes"
 }
 
 # Detect expired tokens in rclone output and print the reconnect command

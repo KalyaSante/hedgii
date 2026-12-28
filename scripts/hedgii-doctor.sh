@@ -371,7 +371,7 @@ test_sync_clients() {
             doctor_log "WARN" "rclone config not found: $rclone_cfg"
             doctor_log "FIX" "Run: sudo hedgii setup-rclone"
             sync_issues=$((sync_issues + 1))
-        elif ! rclone --config "$rclone_cfg" listremotes 2>/dev/null | grep -Fxq "${remote_name}:"; then
+        elif ! grep -Fxq -- "${remote_name}:" <<<"$(rclone --config "$rclone_cfg" listremotes 2>/dev/null)"; then
             doctor_log "WARN" "Configured remote '${remote_name}' not found in $rclone_cfg"
             doctor_log "FIX" "Run: sudo hedgii setup-rclone"
             sync_issues=$((sync_issues + 1))
