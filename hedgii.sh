@@ -452,9 +452,9 @@ migrate_rclone_config() {
 rclone_remote_exists() {
     local remote_name="${1%%:*}" remotes
     # Not "| grep -q": it stops at the first match, and rclone, killed while writing the next remote, made
-    # the whole pipe fail
-    remotes=$(hedgii_rclone listremotes 2>/dev/null) || return 1
-    grep -Fxq -- "${remote_name}:" <<<"$remotes"
+    # the whole pipe fail. Nor <<<, a temporary file with older bash: /tmp may be full.
+    remotes=$'\n'$(hedgii_rclone listremotes 2>/dev/null)$'\n' || return 1
+    [[ "$remotes" == *$'\n'"$remote_name:"$'\n'* ]]
 }
 
 # Detect expired tokens in rclone output and print the reconnect command
@@ -847,13 +847,29 @@ smart_upload_to_cloud() {
 FAILED_DESTINATIONS=()
 HELD_ARCHIVE=""     # archive of this run that a destination did not get: local retention keeps it
 
-# Mistyped or misplaced settings: ignored, they would leave a server without its second copy
-MISPLACED_DESTINATIONS='([keys[], (.settings | objects | keys[] | select(. != "extra_destinations"))] | map(select(test("extra.*dest"; "i"))))'
+# Says why a list of extra destinations that is in the file is not the one in use: without it, a server
+# would do without its second copy and not know it. When a key is written twice, jq keeps the last one.
+ignored_destinations() {
+    grep -qi 'extra.*dest' "$CONFIG_FILE" || return 0
+    if [[ "$(jq -c --stream 'select(length == 2) | .[0]' "$CONFIG_FILE" | sort)" != "$(jq -c 'tostream | select(length == 2) | .[0]' "$CONFIG_FILE" | sort)" ]]; then
+        echo "a setting or a block is written twice in $CONFIG_FILE, only the last one counts"
+        return 0
+    fi
+    jq -r '[paths | select(.[-1] | strings | test("extra.*dest"; "i")) | select(. != ["settings", "extra_destinations"]) | map(tostring) | join(".")]
+        | select(. != []) | "unknown setting \(join(", ")): it must be settings.extra_destinations"' "$CONFIG_FILE"
+}
 
-# A setting that is not a list, or not the right one, counts for one that load_destination refuses
+# A setting that is not a list counts for one, that load_destination refuses
+listed_destinations() {
+    jq '.settings.extra_destinations // [] | if type == "array" then length else 1 end' "$CONFIG_FILE"
+}
+
+# One more when ignored_destinations has something to say
 extra_destinations_count() {
-    jq "($MISPLACED_DESTINATIONS | if . == [] then 0 else 1 end)"'
-        + (.settings.extra_destinations // [] | if type == "array" then length else 1 end)' "$CONFIG_FILE"
+    local count
+    count=$(listed_destinations) || return 1
+    [[ -z "$(ignored_destinations)" ]] || count=$((count + 1))
+    echo "$count"
 }
 
 # Reads destination number <index> into DEST_*. Fails and says why when its configuration is wrong.
@@ -862,14 +878,15 @@ load_destination() { # <index>
     DEST_NAME=$(jq -r --argjson i "$1" '.settings.extra_destinations | arrays | .[$i] | objects | .name | strings
         | select(test("\\A[A-Za-z0-9_-]+\\z"))' "$CONFIG_FILE") || DEST_NAME=""
     DEST_NAME="${DEST_NAME:-extra_destinations[$1]}"
+    if [[ $1 -ge $(listed_destinations) ]]; then
+        hedgii_log "ERROR" "Extra destination $DEST_NAME: $(ignored_destinations)"
+        return 1
+    fi
     problem=$(jq -r --argjson i "$1" '
         def folder: gsub("/+"; "/") | rtrimstr("/");
         (.settings.rclone_remote // "onedrive:hedgii-backups/") as $main
         | .settings.extra_destinations as $all
-        | '"$MISPLACED_DESTINATIONS"' as $misplaced
-        | if $misplaced != [] and $i >= ($all | if type == "array" then length else 0 end)
-            then "unknown setting \($misplaced | join(", ")): it must be settings.extra_destinations"
-          elif ($all | type) != "array" then "must be a list: [{...}]" else $all[$i]
+        | if ($all | type) != "array" then "must be a list: [{...}]" else $all[$i]
         | if type != "object" then "must be an object: {...}"
           elif (.name | type) != "string" or (.name | test("\\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\\z") | not)
             then "name must be made of letters, digits, - and _ (40 at most)"
@@ -980,8 +997,11 @@ send_to_extra_destinations() { # <archive>
     for ((i = 0; i < count; i++)); do
         if ! load_destination "$i"; then
             FAILED_DESTINATIONS+=("$DEST_NAME")
-            HELD_ARCHIVE="$name"
-            echo "$name" > "$(waiting_file)" || true
+            # An incomplete archive does not take the place of a complete one
+            if [[ ${#INCOMPLETE[@]} -eq 0 ]]; then
+                HELD_ARCHIVE="$name"
+                echo "$name" > "$(waiting_file)" || true
+            fi
             continue
         fi
         read_last_send

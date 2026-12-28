@@ -451,7 +451,8 @@ Control Hedgii's behavior and sync options:
 #### **🧊 extra_destinations** - Locked Second Copy
 
 - `extra_destinations` *(list, optional)*: other places that get the archive, less often, and where Hedgii only ever writes. Made for a bucket
-  that this server can't erase: see [Locked Second Copy](#-locked-second-copy-s3-object-lock). Without it, nothing changes
+  that this server can't erase: see [Locked Second Copy](#-locked-second-copy-s3-object-lock). Without it, nothing changes.
+  Add it **inside your `settings` block**: with a second one, JSON only keeps the last
 
 ```json
 "settings": {
@@ -1056,10 +1057,19 @@ rclone copy s3restore:my-bucket/my-server/ARCHIVE .      # fails until it is tha
 
 Then as usual, see [Restoring a Backup](#️-restoring-a-backup). Try it once before you rely on it.
 
+**After an intrusion**, the archive you want may hide behind a fake one of the same name, that the commands above would fetch. List all the versions
+(the older ones are named `ARCHIVE-vDATE-TIME...`), and give the exact name of the right one:
+
+```bash
+rclone lsl --s3-versions s3restore:my-bucket/my-server
+rclone --s3-versions backend restore s3restore:my-bucket/my-server --include 'OLDER_VERSION' -o priority=Standard -o lifetime=7
+rclone copy --s3-versions s3restore:my-bucket/my-server . --include 'OLDER_VERSION'
+ls -l    # the file must be there: rclone may copy nothing without an error
+```
+
 #### **What it does not protect from**
 
-- **Fake archives.** A compromised server can add archives, even under the name of an existing one. The real one is still there, as an older version:
-  `rclone lsl --s3-versions` lists them all. Keep a long retention, and distrust what was sent after the intrusion.
+- **Fake archives.** A compromised server can add archives, even under the name of an existing one. The real one is still there, as an older version (see above). Keep a long retention, and distrust what was sent after the intrusion.
 - **The bill.** With the deposit key, one can also choose a longer lock for the files one sends, billed until its end. Hedgii never does; revoke the key
   after an intrusion.
 - **A leaked key or passphrase.** Nobody can withdraw these archives. In `gpg` mode the passphrase is on every server: prefer the [age mode](#-age-mode-post-quantum-public-keys)
@@ -1074,6 +1084,7 @@ rclone may ask the storage to drop it, which the deposit key refuses; the lifecy
 Large archives need some memory: about 4 × (size / 1000).
 
 State files in `backup_dir`: `hedgii_sent.*` (last send) and `hedgii_waiting.*` (archive not sent yet). If they are lost, the next backup is simply sent.
+Delete `hedgii_sent.*` yourself when the bucket behind the same `rclone_remote` changes (other account, other region, bucket created again): Hedgii can't see it.
 
 ### **🔒 Access Control**
 - Configuration files secured with proper permissions

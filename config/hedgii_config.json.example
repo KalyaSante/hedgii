@@ -136,8 +136,6 @@
     "rclone_config": "/etc/hedgii/rclone.conf",
     "rclone_timeout": 60,
 
-    "extra_destinations": [],
-
     "onedrive_backup_dir": "hedgii-backups/my-server",
     "onedrive_config_dir": "/etc/hedgii/onedrive"
   },

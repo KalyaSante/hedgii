@@ -112,9 +112,13 @@ section_config() {
     check "several rclone remotes: backup exits 0 (got $rc)" test "$rc" -eq 0
     check "several rclone remotes: both copies sent" test -s "$REMOTE/$(last "$COLD")" -a "$(number "$COLD")" -eq 1
 
-    refused() { # <label> <jq filter> <message>
+    write_config 'del(.settings.extra_destinations)'; sed -i '1s|{|{"retention": {"local_keep_last": 5},|' "$HEDGII_CONFIG_FILE"; run_rc hedgii validate-config
+    check "no extra destination: a key written twice elsewhere is accepted as before (got $rc)" test "$rc" -eq 0
+
+    refused() { # <label> <jq filter> <message> [sed command on the file: jq can't write the same key twice]
         repair_cold; rm -f "$REMOTE/"* "$BACKUPS/"*; : > "$TMP/run.out"
-        write_config "$2"; run_rc hedgii validate-config
+        write_config "$2"; [[ -z "${4:-}" ]] || sed -i "$4" "$HEDGII_CONFIG_FILE"
+        run_rc hedgii validate-config
         check "$1: validate-config exits 1 (got $rc)" test "$rc" -eq 1
         check "$1: validate-config says why" logged "ERROR.*$3"
         backup
@@ -128,6 +132,10 @@ section_config() {
     refused "not a list" "$d = ${d}[0]" "must be a list"
     refused "at the root of the file" ".extra_destinations = $d | del($d)" "settings.extra_destinations"
     refused "mistyped setting" ".settings.extra_destination = $d | del($d)" "extra_destination:.*settings.extra_destinations"
+    refused "in another block" ".retention.extra_destinations = $d | del($d)" "retention.extra_destinations.*settings.extra_destinations"
+    local block='"extra_destinations": [{"name": "cold", "rclone_remote": "test:'"$COLD"'", "every_days": 7, "append_only": true}]'
+    refused "second settings block" "del($d)" "twice" "1s|{|{\"settings\": {$block},|"
+    refused "list above an empty one" "$d = []" "twice" "s|\"settings\": {|&$block,|"
     refused "not an object" "$d = [\"cold\"]" "must be an object"
     refused "no name" "${d}[0] |= del(.name)" "name"
     refused "name with a slash" "${d}[0].name = \"../cold\"" "name"
@@ -257,6 +265,19 @@ section_failures() {
     check "incomplete backup: said" logged 'WARN.*cold.*incomplete'
     mkdir "$TMP/disk"; echo x > "$TMP/disk/x"; backup
     check "complete again: sent (got $rc)" test "$rc" -eq 0 -a "$(number "$COLD")" -eq 1
+    # It doesn't take the place of a complete one that is waiting, even with a mistake in the configuration
+    rm -rf "$TMP/disk"; rm -f "$SENT"; break_cold; write_config; backup; one=$(last "$BACKUPS")
+    write_config '.settings.extra_destinations[0].every_days = 0 | .backup_sources += [{source: ($tmp + "/disk"), destination: "disk", description: "Disk"}]'; backup
+    check "incomplete backup, mistake in the configuration: the complete archive is still the one that waits (got $rc)" test "$rc" -eq 8 -a "$(cat "$WAITING")" = "$one"
+    # Nothing due any more (every_days raised): nothing is held back
+    repair_cold; write_config; backup; echo "$(last "$REMOTE")" > "$WAITING"; backup
+    check "not due: no archive held back (got $rc)" test "$rc" -eq 0 -a ! -e "$WAITING" -a "$(number "$BACKUPS")" -eq 0
+    # The name of the waiting archive can't be written: this run keeps it all the same
+    rm -f "$SENT"; break_cold; mkdir "$WAITING"; backup
+    check "waiting file not writable: the archive is kept (got $rc)" test "$rc" -eq 4 -a "$(number "$BACKUPS")" -eq 1
+    write_config '.settings.extra_destinations[0].every_days = 0'; backup
+    check "waiting file not writable, mistake in the configuration: the archive is kept (got $rc)" test "$rc" -eq 4 -a -s "$BACKUPS/$(last "$REMOTE")"
+    rmdir "$WAITING"
     # rclone missing: OneDrive users have none
     rm -f "$SENT"; repair_cold; write_config; printf '#!/bin/sh\nexit 127\n' > "$FAKE/rclone"; chmod +x "$FAKE/rclone"; backup; rm "$FAKE/rclone"
     check "rclone broken: exits 4 (got $rc)" test "$rc" -eq 4
