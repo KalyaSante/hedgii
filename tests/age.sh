@@ -722,23 +722,26 @@ EOF
 # --- Non-ASCII, spaces, quotes, newlines in file names ---
 section_names() {
     local names=("logo_carré.png" "über.txt" "日本語.txt" "emoji 🦔.txt" "with space.txt" "quote'd \"x\".txt" "-dash.txt" 'back\#123slash.txt')
-    local n mode fmt archive out
-    mkdir -p "$SRC/été/日本"
+    local n mode fmt archive out locale
+    mkdir -p "$SRC/été/日本" "$SRC/zz"
+    echo "after every special name" > "$SRC/zz/after.txt"; echo x > "$SRC/École.txt"
+    echo latin1 > "$SRC/"$'caf\xe9.txt'
     for n in "${names[@]}"; do echo "content of $n" > "$SRC/été/日本/$n"; done
-    for mode in copy direct; do for fmt in tar.gz zip; do
+    for locale in "" C.UTF-8; do for mode in copy direct; do for fmt in tar.gz zip; do
         # Newline: only where the report of the archive counts such a file once (direct mode)
         [[ "$mode $fmt" == "direct tar.gz" ]] && echo nl > "$SRC/été/"$'new\nline.txt' || rm -f "$SRC/été/"$'new\nline.txt'
         write_config "$fmt" ".settings.staging_mode = \"$mode\""
-        # As under cron: no locale set
-        run_rc env -u LANG -u LC_ALL -u LC_CTYPE bash "$ROOT/hedgii.sh" curl
-        check "$mode $fmt: curl exits 0 (got $rc)" test "$rc" -eq 0
-        archive=$(newest "$fmt.age"); out="$TMP/restore-$mode-$fmt"
+        # No locale (cron), or a UTF-8 one
+        run_rc env -u LC_ALL -u LC_CTYPE LANG="$locale" bash "$ROOT/hedgii.sh" curl
+        check "$mode $fmt, LANG='$locale': curl exits 0 (got $rc)" test "$rc" -eq 0
+        archive=$(newest "$fmt.age"); out="$TMP/restore-$mode-$fmt-$locale"
         run_rc bash "$ROOT/scripts/decrypt.sh" --identity "$KEYS/main.key" "$archive" "$out"
         check "$mode $fmt: decrypt.sh exits 0 (got $rc)" test "$rc" -eq 0
-        check "$mode $fmt: restored tree identical, names included" diff -r "$SRC" "$out/data"
-        check "$mode $fmt: full verify finds every file" hedgii verify --local --identity "$KEYS/main.key"
+        check "$mode $fmt, LANG='$locale': restored tree identical, names included" diff -r "$SRC" "$out/data"
+        run_rc env -u LC_ALL -u LC_CTYPE LANG="$locale" bash "$ROOT/hedgii.sh" verify --local --identity "$KEYS/main.key"
+        check "$mode $fmt, LANG='$locale': full verify finds every file (got $rc)" test "$rc" -eq 0
         sleep 1
-    done; done
+    done; done; done
     # Non-ASCII paths for the keys and the backups themselves
     mkdir -p "$TMP/clés 🔑" "$TMP/sauvegardes été"
     cp "$TMP/recipients.txt" "$TMP/clés 🔑/clé publique.txt"; cp "$KEYS/main.key" "$TMP/clés 🔑/privée.key"

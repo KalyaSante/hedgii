@@ -124,11 +124,15 @@ names=("logo_carré.png" "über.txt" "日本.txt" "with space.txt" 'back\#123sla
 for n in "${names[@]}"; do echo "$n" > "$INTL/$n"; done
 nl_name=$'new\nline.txt'
 echo "newline" > "$INTL/$nl_name"
+# rsync escapes some bytes of UTF-8 names (É, œ, 日...), which leaves invalid UTF-8 in its list: in a
+# UTF-8 locale, everything listed after such a name used to be left out without a word
+echo "last" > "$INTL/École.txt"; mkdir -p "$SRC2/zz"; echo "after" > "$SRC2/zz/after.txt"
+names+=("École.txt" "../zz/after.txt")
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$INTL/app.sock"
 for fmt in tar.gz zip; do
     write_config "$fmt" "test:$REMOTE/" '.settings.staging_mode = "direct"'
     : > "$HEDGII_LOG_FILE"
-    rc=0; hedgii curl || rc=$?
+    rc=0; LANG=C.UTF-8 LC_ALL='' hedgii curl || rc=$?
     check "direct $fmt, special names: curl exits 0 (got $rc)" test "$rc" -eq 0
     archive=$(newest_archive "$fmt")
     out="$TMP/restore-intl-$fmt"
@@ -141,7 +145,7 @@ for fmt in tar.gz zip; do
 done
 check "direct tar.gz: name with a newline restored" test -f "$TMP/restore-intl-tar.gz/second/intl/$nl_name"
 check "direct zip: name with a newline reported as skipped" grep -q "with a newline skipped" "$TMP/run.out"
-rm -rf "$INTL"
+rm -rf "$INTL" "$SRC2/zz"
 
 # verify streams tar.gz (no extra disk), needs the decrypted copy for zip and the download for
 # remote, and checks that space before starting (#31)
