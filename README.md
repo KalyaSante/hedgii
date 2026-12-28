@@ -339,6 +339,7 @@ Control Hedgii's behavior and sync options:
 }
 ```
 
+- **One remote folder per server**: archive names don't contain the host, and `remote_keep_days` applies to the whole folder.
 - After a verified upload, the archive is marked with an `<archive>.uploaded` file.
 - Local purge deletes only *uploaded* archives beyond the newest `local_keep_last` **and** older than `local_keep_days`.
 - An archive that was never uploaded is **never** deleted automatically; it is reported as `WARN` at each run, by `hedgii peek` and `hedgii-doctor`.
@@ -828,7 +829,9 @@ sudo hedgii setup-sync
 # Check with: cat /etc/cron.d/hedgii-backup
 
 # Manual cron setup if needed
-echo "0 2 * * * root /usr/local/bin/hedgii curl >> /var/log/hedgii/cron.log 2>&1" | sudo tee /etc/cron.d/hedgii-backup
+# PATH: cron's default one has no /usr/local/bin, where age and rclone may be installed
+printf '%s\n' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  '0 2 * * * root /usr/local/bin/hedgii curl >> /var/log/hedgii/cron.log 2>&1' | sudo tee /etc/cron.d/hedgii-backup
 ```
 
 ### **Custom Scripts Integration**
@@ -1021,7 +1024,8 @@ through the notifications, and it exits 6 on failure. The installer offers a wee
 (`/etc/cron.d/hedgii-backup`). With the OneDrive client (upload-only), it checks the local archive.
 
 **age mode**: the server can't decrypt, so `hedgii verify` compares the archive with the SHA-256 recorded when it was created and
-fully decrypted (`hedgii_checksums.sha256` in `backup_dir`, kept after the local archive is pruned). The remote archive is read as a stream,
+fully decrypted (`hedgii_checksums.sha256` in `backup_dir`, kept after the local archive is pruned). By default it checks the last archive
+made by **this** machine, and fails when it is not on the remote. The remote archive is read as a stream,
 without using disk space. This proves that the archive is intact, **not** that your private key opens it: run the full check
 now and then from a trusted Linux machine (or WSL), with `jq`, `rclone` and age installed. It only needs a small configuration file:
 

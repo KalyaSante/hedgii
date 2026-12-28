@@ -81,15 +81,16 @@ fi
 
 tar -xzf "$work_dir/$archive" -C "$work_dir" age/age age/age-keygen || fail "Unexpected content in $archive"
 mkdir -p "$PREFIX"
+trap 'rm -rf "$work_dir" "$PREFIX/.age.new" "$PREFIX/.age-keygen.new"' EXIT
 for bin in age age-keygen; do
-    # Run before being installed: catches a wrong --arch or a noexec/ABI problem
-    [[ "$("$work_dir/age/$bin" --version 2>/dev/null)" == "v$AGE_VERSION" ]] || fail "$bin does not run on this machine (architecture $ARCH). Nothing was installed."
+    install -m 755 "$work_dir/age/$bin" "$PREFIX/.$bin.new" || fail "Cannot write to $PREFIX (run with sudo?)"
+    # Run from its destination (the temp dir may be mounted noexec) but before replacing anything
+    [[ "$("$PREFIX/.$bin.new" --version 2>/dev/null)" == "v$AGE_VERSION" ]] \
+        || fail "$bin does not run on this machine (binary for $ARCH, machine $(uname -m), or $PREFIX mounted noexec). Nothing was installed."
 done
 for bin in age age-keygen; do
-    # New file then rename: a backup running right now keeps its binary
-    if ! install -m 755 "$work_dir/age/$bin" "$PREFIX/.$bin.new" || ! mv -f "$PREFIX/.$bin.new" "$PREFIX/$bin"; then
-        fail "Cannot write to $PREFIX (run with sudo?)"
-    fi
+    # Rename: a backup running right now keeps its binary
+    mv -f "$PREFIX/.$bin.new" "$PREFIX/$bin" || fail "Cannot write to $PREFIX (run with sudo?)"
 done
 info "✅ age $AGE_VERSION installed in $PREFIX"
 

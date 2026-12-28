@@ -37,6 +37,12 @@ uninstall() { rc=0; (cd "$ROOT" && printf 'yes\n%s\n' "$1" | bash uninstall.sh) 
 
 # age isn't there yet for the keys below: installed by the script itself, in its own directory
 bash "$ROOT/scripts/install-age.sh" --prefix "$TMP/age" > "$TMP/out" 2>&1 || { cat "$TMP/out"; exit 1; }
+# /tmp mounted noexec, as on many hardened servers
+mkdir "$TMP/noexec"; mount -t tmpfs -o noexec tmpfs "$TMP/noexec"
+rc=0; TMPDIR="$TMP/noexec" bash "$ROOT/scripts/install-age.sh" --prefix "$TMP/age2" > "$TMP/out" 2>&1 || rc=$?
+check "install-age with a noexec /tmp (got $rc)" test "$rc" -eq 0 -a -x "$TMP/age2/age" -a -x "$TMP/age2/age-keygen"
+rc=0; bash "$ROOT/scripts/install-age.sh" --arch "$([[ $(uname -m) == x86_64 ]] && echo arm64 || echo amd64)" --prefix "$TMP/age3" > "$TMP/out" 2>&1 || rc=$?
+check "install-age: binary of another architecture refused, nothing left (got $rc)" test "$rc" -ne 0 -a -z "$(ls -A "$TMP/age3")"
 umask 077
 for k in main spare; do "$TMP/age/age-keygen" -pq > "$TMP/$k.key" 2>/dev/null; "$TMP/age/age-keygen" -y "$TMP/$k.key" > "$TMP/$k.pub"; done
 "$TMP/age/age-keygen" -pq=false 2>/dev/null | "$TMP/age/age-keygen" -y > "$TMP/classic.pub" 2>/dev/null
