@@ -668,6 +668,13 @@ cleanup_staging() {
     mkdir -p "$(dirname "$staging_base")"
     staging_dir=$(mktemp -d "${staging_base%/}.XXXXXX") || return 1
     chmod 700 "$staging_dir"
+    # Direct mode keeps its file lists next to it. Created right now, without -p: staging is often in
+    # /tmp, where another user could prepare this directory (links to files of root, false lists).
+    if [[ "$(get_staging_mode)" == "direct" ]] && ! mkdir -m 700 "$staging_dir.lists"; then
+        hedgii_log "ERROR" "Cannot create $staging_dir.lists" >&2
+        rm -rf "$staging_dir"
+        return 1
+    fi
     hedgii_log "INFO" "Created clean staging directory: $staging_dir" >&2
 
     echo "$staging_dir"
@@ -707,8 +714,13 @@ source_dry_run() {
     rmdir "$empty"
     # LC_ALL=C and -a: recent rsync escapes single bytes of UTF-8 names (\#ooo), leaving invalid UTF-8.
     # In a UTF-8 locale, grep would take these lines for binary data and drop them without failing.
-    LC_ALL=C grep -aE '^.{11}\|' <<<"$out" > "$list_file" || true
-    sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.'
+    # (No here-string: bash may put it in a temporary file, and fail like an empty list on a full disk.)
+    printf '%s\n' "$out" | LC_ALL=C grep -aE '^.{11}\|' > "$list_file" || true
+    if [[ "$list_file" != /dev/null ]]; then
+        # Really all there? A list cut short means files missing from the backup.
+        [[ "$(wc -l < "$list_file")" == "$(printf '%s\n' "$out" | LC_ALL=C grep -acE '^.{11}\|')" ]] || return 4
+    fi
+    printf '%s\n' "$out" | sed -n 's/^Total file size: \([0-9,.]*\) bytes.*/\1/p' | tr -d ',.'
 }
 
 get_staging_mode() {
@@ -796,14 +808,18 @@ check_space_before_archive() {
 # the same exclusions as a copy.
 DIRECT_BYTES=0
 DIRECT_FILES=0
+staging_full() {
+    hedgii_log "ERROR" "Cannot write the file lists in $1.lists (disk full?): stopping, the backup would lack files. Direct mode needs about 200 bytes per file there: see settings.staging_dir"
+    exit $EXIT_NO_SPACE
+}
+
 stage_direct_source() {
     local source="$1" dest_relative="$2" staging_dir="$3" source_index="$4"
-    local lists_dir="$staging_dir.lists" items bytes
-    mkdir -p "$lists_dir"
-    items=$(mktemp "$lists_dir/items.XXXXXX")
-    if ! bytes=$(source_dry_run "$source" "$source_index" "$items"); then
-        return 1
-    fi
+    local lists_dir="$staging_dir.lists" items bytes list_rc=0
+    items=$(mktemp "$lists_dir/items.XXXXXX") || staging_full "$staging_dir"
+    bytes=$(source_dry_run "$source" "$source_index" "$items") || list_rc=$?
+    [[ $list_rc -ne 4 ]] || staging_full "$staging_dir"
+    [[ $list_rc -eq 0 ]] || return 1
     ln -s "$(realpath "$source")" "$staging_dir/$dest_relative"
 
     # NUL-separated list of "./<dest>/<name>": decodes rsync's \#ooo escapes, skips sockets,
@@ -826,8 +842,9 @@ stage_direct_source() {
             $files++ if $type eq "f";
             print $fh "./$dest/$name\0";
         }
+        close($fh) or die "$out: $!";    # a full disk may only show up here
         print "$files $dropped\n";
-    ' "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items") || return 1
+    ' "$dest_relative" "$drop_newlines" "$lists_dir/$source_index.list" < "$items" 2>>"$LOG_FILE") || staging_full "$staging_dir"
     read -r files dropped <<<"$counts"
     if [[ "$dropped" -gt 0 ]]; then
         hedgii_log "ERROR" "  $dropped file name(s) with a newline skipped in $source: ZIP can't store them in direct mode, use tar.gz or copy mode"
@@ -847,6 +864,7 @@ SAFE_DESTINATION=""
 RELOCATED=()
 choose_destination() { # <staging dir> <destination> <other place> <what> [non-empty: must not exist yet]
     local staging_dir="$1" destination="$2" what="$4" must_be_free="${5:-}" root target reason=""
+    while [[ "$destination" == ?*/ ]]; do destination="${destination%/}"; done    # "web/" is "web"
     SAFE_DESTINATION="$destination"
     root=$(realpath -m "$staging_dir")
     target=$(realpath -m -s "$root/$destination")    # -s: ".." applied, links not followed
@@ -1149,8 +1167,11 @@ encrypt_staging() {
     if [[ -d "$staging_dir.lists" ]]; then
         file_list="$staging_dir.lists/archive.files"   # not *.list: read by the glob below
         # NUL-separated, "./" prefix: same member names as the recursive tar of copy mode
-        { (cd "$staging_dir" && find . -mindepth 1 ! -type l -print0)
-          cat "$staging_dir.lists/"*.list; } > "$file_list"
+        if ! { (cd "$staging_dir" && find . -mindepth 1 ! -type l -print0) \
+            && find "$staging_dir.lists" -maxdepth 1 -name '*.list' -exec cat {} +; } > "$file_list"; then
+            hedgii_log "ERROR" "Cannot write the list of files to archive in $staging_dir.lists (disk full?)" >&2
+            return 1
+        fi
     fi
 
     local archiver archiver_err
@@ -1684,7 +1705,7 @@ verify_archive() {
         return 1
     fi
     expected=$(sed -n 's/^Total files: *\([0-9][0-9]*\).*/\1/p' "$report_file" | head -n1)
-    actual=$(LC_ALL=C grep -ac . <<<"$listing" || true)
+    actual=$(printf '%s\n' "$listing" | LC_ALL=C grep -ac . || true)
     # Fewer files than reported means data is missing. More is possible (zip follows symlinks).
     # In direct mode the report is written before the archive, from a listing of live files: some
     # can vanish before tar reads them (the backup log has a WARN for those), so it's a warning.
