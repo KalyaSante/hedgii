@@ -1029,7 +1029,9 @@ Hedgii neither creates nor configures it. Example with Scaleway:
   One key can serve all the servers, each in its own folder.
 - **Restore key**, allowed to list, read and restore. It stays on your computer, **never on a server**.
 
-On the server, with rclone 1.60 or later (Ubuntu 22.04 and Debian 11 ship an older one, which fails), declare the remote in `/etc/hedgii/rclone.conf`. `provider` matters: Scaleway accepts 1,000 parts per file, and rclone sizes them accordingly.
+On the server, with rclone 1.60 or later (Ubuntu 22.04 and Debian 11 ship an older one, which fails), declare the remote in the `rclone.conf` that Hedgii already uses: `settings.rclone_config`, or else `/etc/hedgii/rclone.conf`, or else `/root/.config/rclone/rclone.conf`.
+⚠️ Don't create the second one while the main copy uses the third: Hedgii would no longer find its remote. The file holds the keys: `chmod 600`.
+`provider` matters: Scaleway accepts 1,000 parts per file, and rclone sizes them accordingly.
 
 ```ini
 [s3cold]
@@ -1058,7 +1060,7 @@ rclone copy s3restore:my-bucket/my-server/ARCHIVE .      # fails until it is tha
 Then as usual, see [Restoring a Backup](#️-restoring-a-backup). Try it once before you rely on it.
 
 **After an intrusion**, the archive you want may hide behind a fake one of the same name, that the commands above would fetch. List all the versions
-(the older ones are named `ARCHIVE-vDATE-TIME...`), and give the exact name of the right one:
+(the older ones have their date before the last extension: `hedgii_backup_....tar.gz-vDATE-TIME.age`), and give the exact name of the right one:
 
 ```bash
 rclone lsl --s3-versions s3restore:my-bucket/my-server

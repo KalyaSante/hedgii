@@ -112,8 +112,20 @@ section_config() {
     check "several rclone remotes: backup exits 0 (got $rc)" test "$rc" -eq 0
     check "several rclone remotes: both copies sent" test -s "$REMOTE/$(last "$COLD")" -a "$(number "$COLD")" -eq 1
 
-    write_config 'del(.settings.extra_destinations)'; sed -i '1s|{|{"retention": {"local_keep_last": 5},|' "$HEDGII_CONFIG_FILE"; run_rc hedgii validate-config
-    check "no extra destination: a key written twice elsewhere is accepted as before (got $rc)" test "$rc" -eq 0
+    accepted() { # <label> <jq filter> <copies sent there> <sed command on the file: jq can't write the same key twice>
+        repair_cold; rm -f "$REMOTE/"* "$BACKUPS/"*; : > "$TMP/run.out"
+        write_config "$2"; sed -i "$4" "$HEDGII_CONFIG_FILE"
+        run_rc hedgii validate-config
+        check "$1: validate-config exits 0 (got $rc)" test "$rc" -eq 0
+        backup
+        check "$1: backup exits 0 (got $rc)" test "$rc" -eq 0
+        check "$1: $3 sent there, nothing kept here" test "$(number "$COLD")" -eq "$3" -a "$(number "$BACKUPS")" -eq 0
+    }
+    # Only the names of the settings count, neither their values nor the notes and what is put aside ("_...")
+    local notes='1s|{|{"_note": 1, "_note": 2, "retention": {"local_keep_last": 5},|'
+    accepted "no extra destination, a key written twice" 'del(.settings.extra_destinations) | .backup_sources[0].description = "extra destination"' 0 "$notes"
+    accepted "one extra destination, another key written twice" '.' 1 "$notes"
+    accepted "extra destinations put aside" '.settings._extra_destinations = .settings.extra_destinations | del(.settings.extra_destinations)' 0 "$notes"
 
     refused() { # <label> <jq filter> <message> [sed command on the file: jq can't write the same key twice]
         repair_cold; rm -f "$REMOTE/"* "$BACKUPS/"*; : > "$TMP/run.out"
@@ -326,15 +338,18 @@ section_s3() {
     write_only "s3"
     # In several parts
     head -c 12000000 /dev/urandom > "$SRC/big.bin"; rm -f "$SENT"; : > "$requests"
-    export RCLONE_S3_UPLOAD_CUTOFF=5M RCLONE_S3_CHUNK_SIZE=5M; backup; name=$(last "$REMOTE")
+    # As above 256 MiB: rclone 1.64 and later then use several threads, and read the object back at the end. Refused,
+    # so sent again, and each copy stays locked. The rclone of the CI job "Oldest bash, recent rclone" shows it.
+    export RCLONE_S3_UPLOAD_CUTOFF=5M RCLONE_S3_CHUNK_SIZE=5M RCLONE_MULTI_THREAD_CUTOFF=5M; backup; name=$(last "$REMOTE")
     check "s3, several parts: exits 0 (got $rc)" test "$rc" -eq 0
+    check "s3, several parts: sent once" test "$(grep -c '^POST.*uploads' "$requests")" -eq 1
     check "s3, several parts: same archive in the bucket" cmp "$REMOTE/$name" "$TMP/s3/bucket/server/$name"
     check "s3, several parts: really sent in parts" test "$(grep -c '^PUT.*partNumber' "$requests")" -ge 3
     check "s3, several parts: cold storage class" grep -q '^POST.*class=GLACIER' "$requests"
     write_only "s3, several parts"
     local mode size
     for size in parts single; do
-        [[ $size == parts ]] || { unset RCLONE_S3_UPLOAD_CUTOFF RCLONE_S3_CHUNK_SIZE; rm -f "$SRC/big.bin"; }
+        [[ $size == parts ]] || { unset RCLONE_S3_UPLOAD_CUTOFF RCLONE_S3_CHUNK_SIZE RCLONE_MULTI_THREAD_CUTOFF; rm -f "$SRC/big.bin"; }
         for mode in denied cut corrupt; do
             rm -f "$SENT"; echo "$mode" > "$TMP/mode"; backup
             check "s3 $mode ($size): exits 4 (got $rc)" test "$rc" -eq 4

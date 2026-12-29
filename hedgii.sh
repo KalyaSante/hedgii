@@ -849,13 +849,16 @@ HELD_ARCHIVE=""     # archive of this run that a destination did not get: local 
 
 # Says why a list of extra destinations that is in the file is not the one in use: without it, a server
 # would do without its second copy and not know it. When a key is written twice, jq keeps the last one.
+# Only names count, and those that start with "_" are notes, or settings put aside.
 ignored_destinations() {
+    local about='def about: map(strings) | any(.[]; test("extra.*dest"; "i")) and all(.[]; startswith("_") | not);'
     grep -qi 'extra.*dest' "$CONFIG_FILE" || return 0
-    if [[ "$(jq -c --stream 'select(length == 2) | .[0]' "$CONFIG_FILE" | sort)" != "$(jq -c 'tostream | select(length == 2) | .[0]' "$CONFIG_FILE" | sort)" ]]; then
+    if [[ "$(jq -c --stream "$about"'select(length == 2) | .[0] | select(about)' "$CONFIG_FILE" | sort)" \
+        != "$(jq -c "$about"'tostream | select(length == 2) | .[0] | select(about)' "$CONFIG_FILE" | sort)" ]]; then
         echo "a setting or a block is written twice in $CONFIG_FILE, only the last one counts"
         return 0
     fi
-    jq -r '[paths | select(.[-1] | strings | test("extra.*dest"; "i")) | select(. != ["settings", "extra_destinations"]) | map(tostring) | join(".")]
+    jq -r "$about"'[paths | select(about) | select(.[-1] | strings | test("extra.*dest"; "i")) | select(. != ["settings", "extra_destinations"]) | map(tostring) | join(".")]
         | select(. != []) | "unknown setting \(join(", ")): it must be settings.extra_destinations"' "$CONFIG_FILE"
 }
 
@@ -968,9 +971,9 @@ send_to_destination() { # <archive>
     local attempt out target="$DEST_REMOTE"
     destination_usable || return 1
     [[ "$target" == */ || "$target" == *: ]] || target+="/"
-    # The key of a locked bucket can only write. Without the first three options rclone also reads or
-    # lists, and fails (403).
-    local -a options=(--s3-no-check-bucket --s3-no-head --no-check-dest --retries 1)
+    # The key of a locked bucket can only write. Without the first four options rclone also reads or
+    # lists, and fails (403), sometimes after a complete upload: each attempt then leaves a locked copy.
+    local -a options=(--s3-no-check-bucket --s3-no-head --no-check-dest --multi-thread-streams 0 --retries 1)
     [[ -z "$DEST_CLASS" ]] || options+=(--s3-storage-class "$DEST_CLASS")
     for attempt in 1 2 3; do
         hedgii_log "INFO" "📤 Sending to $DEST_NAME, attempt $attempt/3..."
@@ -2416,7 +2419,7 @@ hedgii_curl_run() {
     # Whatever happened to the main copy
     local not_sent
     send_to_extra_destinations "$encrypted_file" || FAILED_DESTINATIONS+=("extra_destinations")
-    not_sent=$(IFS=,; echo "${FAILED_DESTINATIONS[*]}")
+    not_sent=$(IFS=,; echo "${FAILED_DESTINATIONS[*]:-}")    # ":-": bash 4.3 calls an empty list unset
     if [[ ${#FAILED_DESTINATIONS[@]} -gt 0 ]]; then
         hedgii_log "ERROR" "This backup was NOT sent to: $not_sent"
     fi
