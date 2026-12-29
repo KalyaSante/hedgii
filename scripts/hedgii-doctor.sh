@@ -371,7 +371,7 @@ test_sync_clients() {
             doctor_log "WARN" "rclone config not found: $rclone_cfg"
             doctor_log "FIX" "Run: sudo hedgii setup-rclone"
             sync_issues=$((sync_issues + 1))
-        elif ! rclone --config "$rclone_cfg" listremotes 2>/dev/null | grep -Fxq "${remote_name}:"; then
+        elif ! grep -Fxq -- "${remote_name}:" <<<"$(rclone --config "$rclone_cfg" listremotes 2>/dev/null)"; then
             doctor_log "WARN" "Configured remote '${remote_name}' not found in $rclone_cfg"
             doctor_log "FIX" "Run: sudo hedgii setup-rclone"
             sync_issues=$((sync_issues + 1))
@@ -442,6 +442,19 @@ test_sync_clients() {
     else
         doctor_log "WARN" "OneDrive client not installed"
         doctor_log "FIX" "Install from: https://github.com/abraunegg/onedrive"
+    fi
+
+    # Extra destinations: Hedgii knows their state without sending anything (a test file would stay locked)
+    if grep -qi 'extra.*dest' "$CONFIG_FILE" 2>/dev/null; then
+        local line
+        while IFS= read -r line; do
+            if [[ "$line" == WARN:* || "$line" == ERROR:* ]]; then
+                doctor_log "WARN" "${line#*:}"
+                sync_issues=$((sync_issues + 1))
+            else
+                doctor_log "OK" "${line#*:}"
+            fi
+        done < <(/usr/local/bin/hedgii sync-status 2>&1 | sed -nE 's/^.*\[([A-Z]+)\] (Extra destination .*)$/\1:\2/p')
     fi
 
     # Check current sync method
