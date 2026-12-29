@@ -35,13 +35,45 @@ jobs:
         run: bash tests/integration.sh
       - name: age mode failure and safety tests
         run: bash tests/age.sh
+      - name: Extra destinations tests (locked bucket played by a local server)
+        run: bash tests/destinations.sh
       - name: Installer tests (isolated copy of the system)
         run: sudo bash tests/install.sh
+
+  # bash 4.3 (Ubuntu 16.04) treats empty lists differently, and rclone 1.64 and later large uploads
+  old-and-new:
+    name: Oldest bash, recent rclone
+    runs-on: ubuntu-latest
+    env:
+      PINNED_RCLONE: 1.76.1
+      PINNED_RCLONE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y gpg jq rsync unzip zip && sudo bash scripts/install-age.sh
+      - name: Install the pinned rclone
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rclone.zip" "https://github.com/rclone/rclone/releases/download/v$PINNED_RCLONE/rclone-v$PINNED_RCLONE-linux-amd64.zip"
+          echo "$PINNED_RCLONE_SHA256  $RUNNER_TEMP/rclone.zip" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/bin" && unzip -jq "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP/bin"
+      - name: Take bash 4.3 from the Ubuntu 16.04 image
+        run: |
+          container=$(docker create ubuntu:16.04)
+          docker cp "$container:/bin/bash" "$RUNNER_TEMP/bin/bash"
+          docker cp -L "$container:/lib/x86_64-linux-gnu/libtinfo.so.5" "$RUNNER_TEMP/libtinfo.so.5"
+          sudo cp "$RUNNER_TEMP/libtinfo.so.5" /lib/x86_64-linux-gnu/
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Versions in use
+        run: bash --version | grep 'version 4.3' && rclone version | grep "v$PINNED_RCLONE"
+      - name: Backup and restore integration tests
+        run: bash tests/integration.sh
+      - name: Extra destinations tests
+        run: bash tests/destinations.sh
 
   # A version bump reaching master becomes a tag + GitHub release, once the checks are green
   release:
     name: Release
-    needs: [shellcheck, tests]
+    needs: [shellcheck, tests, old-and-new]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
